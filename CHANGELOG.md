@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.9](https://github.com/OxideAV/oxideav-hdr/compare/v0.0.8...v0.0.9) - 2026-12-26
+
+### Other
+
+- test module moved to the end of the file (clippy items_after_test_module)
+
 ## [0.0.8](https://github.com/OxideAV/oxideav-hdr/compare/v0.0.7...v0.0.8) - 2026-11-07
 
 ### Other
