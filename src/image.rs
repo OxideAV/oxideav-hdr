@@ -130,1398 +130,6 @@ fn buf_rotate_90_ccw(pixels: &[f32], width: usize, height: usize) -> Vec<f32> {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A zero-area picture the public constructors refuse; the field
-    /// literal is only reachable in-crate.
-    fn degenerate(width: u32, height: u32) -> HdrImage {
-        HdrImage {
-            width,
-            height,
-            format: PixelFormat::RgbF32Le,
-            planes: vec![Plane::new(width as usize * 12, Vec::new())],
-            color: ColorInfo::hdr_default(),
-            metadata: Metadata::default(),
-            header: HdrHeader::default(),
-        }
-    }
-
-    #[test]
-    fn zero_dimensions_are_rejected_by_constructors() {
-        assert!(matches!(
-            HdrImage::from_f32(0, 4, Vec::new()),
-            Err(HdrError::InvalidData(_))
-        ));
-        assert!(matches!(
-            HdrImage::from_f32(8, 0, Vec::new()),
-            Err(HdrError::InvalidData(_))
-        ));
-    }
-
-    #[test]
-    fn to_rgbe_quads_matches_per_pixel_encoder() {
-        // The quad stream must be bit-identical to running rgb_to_rgbe on
-        // each pixel in top-down order — the same quads the encoder writes.
-        use crate::rgbe::rgb_to_rgbe;
-        let pixels = vec![1.0_f32, 0.5, 0.25, 4.0, 2.0, 1.0, 0.0, 0.0, 0.0];
-        let img = HdrImage::from_f32(3, 1, pixels.clone()).unwrap();
-        let quads = img.to_rgbe_quads();
-        assert_eq!(quads.len(), 3);
-        for (i, px) in pixels.as_chunks::<3>().0.iter().enumerate() {
-            assert_eq!(quads[i], rgb_to_rgbe([px[0], px[1], px[2]]), "pixel {i}");
-        }
-        // Spec §3 worked example: (1.0, 0.5, 0.25) -> (128, 64, 32, 129).
-        assert_eq!(quads[0], [128, 64, 32, 129]);
-        // Black pixel -> all-zero sentinel.
-        assert_eq!(quads[2], [0, 0, 0, 0]);
-    }
-
-    #[test]
-    fn from_rgbe_quads_decodes_each_quad() {
-        // Building from quads must decode each with rgbe_to_rgb into the
-        // float buffer, top-down.
-        use crate::rgbe::rgbe_to_rgb;
-        let quads = [[128, 64, 32, 129], [200, 100, 50, 130], [0, 0, 0, 0]];
-        let img = HdrImage::from_rgbe_quads(3, 1, &quads, HdrHeader::default()).unwrap();
-        assert_eq!(img.width, 3);
-        assert_eq!(img.height, 1);
-        assert_eq!(img.pixels().len(), 9);
-        for (i, &q) in quads.iter().enumerate() {
-            let rgb = rgbe_to_rgb(q);
-            assert_eq!(&img.pixels()[i * 3..i * 3 + 3], &rgb[..], "pixel {i}");
-        }
-        // The worked-example quad decodes to (1.0, 0.5, 0.25).
-        assert_eq!(&img.pixels()[0..3], &[1.0, 0.5, 0.25]);
-    }
-
-    #[test]
-    fn rgbe_quads_round_trip_bit_exactly_for_normalised_quads() {
-        // The core bit-exact contract: a picture built from normalised
-        // RGBE quads (dominant mantissa >= 128, magnitude above the 1e-32
-        // black floor) re-encodes to *exactly* the same quads. Walk a
-        // representative spread of exponents and mantissa shapes. The
-        // smallest exponent byte sampled is 64: byte 1 (unbiased -127)
-        // decodes to ~2^-128, below the 1e-32 floor rgb_to_rgbe flushes
-        // to black, so it is intentionally *not* a member of the
-        // bit-exact subset (the floor boundary is pinned by a dedicated
-        // test below).
-        let mut quads = Vec::new();
-        for e in [64u8, 128, 129, 200, 255] {
-            for &dom in &[128u8, 200, 255] {
-                quads.push([dom, dom / 2, dom / 4, e]);
-                quads.push([dom / 4, dom, dom / 2, e]);
-                quads.push([dom / 2, dom / 4, dom, e]);
-            }
-        }
-        // Include the black sentinel — it round-trips to itself too.
-        quads.push([0, 0, 0, 0]);
-        let n = quads.len() as u32;
-        let img = HdrImage::from_rgbe_quads(n, 1, &quads, HdrHeader::default()).unwrap();
-        let back = img.to_rgbe_quads();
-        assert_eq!(back, quads, "normalised-quad round-trip drifted");
-    }
-
-    #[test]
-    fn rgbe_quads_below_black_floor_flush_to_sentinel() {
-        // A normalised-mantissa quad whose *decoded* magnitude sits below
-        // the 1e-32 floor rgb_to_rgbe enforces does NOT round-trip to
-        // itself — it collapses to the all-zero sentinel. Exponent byte 1
-        // (unbiased -127) with the maximal mantissa 255 decodes to
-        // ~255/256 * 2^-127 ≈ 1.5e-38, comfortably below 1e-32, so the
-        // re-encode flushes it to black. This pins the lower boundary of
-        // the bit-exact subset.
-        let quads = [[255u8, 255, 255, 1]];
-        let img = HdrImage::from_rgbe_quads(1, 1, &quads, HdrHeader::default()).unwrap();
-        let back = img.to_rgbe_quads();
-        assert_eq!(
-            back[0],
-            [0, 0, 0, 0],
-            "sub-floor quad should flush to sentinel"
-        );
-    }
-
-    #[test]
-    fn from_rgbe_quads_preserves_supplied_header() {
-        let header = HdrHeader {
-            format: crate::HdrFormat::Xyze,
-            exposure: Some(2.5),
-            ..HdrHeader::default()
-        };
-        let quads = [[128, 64, 32, 129]];
-        let img = HdrImage::from_rgbe_quads(1, 1, &quads, header.clone()).unwrap();
-        assert_eq!(img.header.format, crate::HdrFormat::Xyze);
-        assert_eq!(img.header.exposure, Some(2.5));
-    }
-
-    #[test]
-    fn apply_exposure_scales_pixels_and_clears_header() {
-        let mut img = HdrImage::from_f32(1, 2, vec![1.0, 0.5, 0.25, 2.0, 1.0, 0.5]).unwrap();
-        img.header.exposure = Some(0.5);
-        img.apply_exposure();
-        assert!(img.header.exposure.is_none(), "exposure slot not cleared");
-        assert!((img.pixels()[0] - 0.5).abs() < 1e-6);
-        assert!((img.pixels()[5] - 0.25).abs() < 1e-6);
-        // Second call must be a no-op (slot is None).
-        img.apply_exposure();
-        assert!((img.pixels()[0] - 0.5).abs() < 1e-6);
-    }
-
-    #[test]
-    fn apply_exposure_with_none_does_nothing() {
-        let mut img = HdrImage::from_f32(1, 1, vec![1.0, 0.5, 0.25]).unwrap();
-        assert!(img.header.exposure.is_none());
-        img.apply_exposure();
-        assert!((img.pixels()[0] - 1.0).abs() < 1e-6);
-        assert!((img.pixels()[1] - 0.5).abs() < 1e-6);
-    }
-
-    #[test]
-    fn apply_exposure_unit_factor_is_a_no_op() {
-        // EXPOSURE=1.0 should not perturb the float pixels and still
-        // clears the header slot.
-        let mut img = HdrImage::from_f32(1, 1, vec![0.5, 0.25, 0.125]).unwrap();
-        img.header.exposure = Some(1.0);
-        img.apply_exposure();
-        assert!(img.header.exposure.is_none());
-        assert!((img.pixels()[0] - 0.5).abs() < 1e-6);
-        assert!((img.pixels()[1] - 0.25).abs() < 1e-6);
-        assert!((img.pixels()[2] - 0.125).abs() < 1e-6);
-    }
-
-    #[test]
-    fn adjust_exposure_factor_scales_pixels_and_records_multiplier() {
-        // No prior record: the slot seeds from the spec default 1.0 and
-        // becomes Some(factor); pixels are multiplied by the factor.
-        let mut img = HdrImage::from_f32(1, 1, vec![1.0, 0.5, 0.25]).unwrap();
-        assert!(img.adjust_exposure_factor(4.0));
-        assert_eq!(img.header.exposure, Some(4.0));
-        assert!((img.pixels()[0] - 4.0).abs() < 1e-6);
-        assert!((img.pixels()[1] - 2.0).abs() < 1e-6);
-        assert!((img.pixels()[2] - 1.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn adjust_exposure_factor_stacks_with_existing_record() {
-        // EXPOSURE is cumulative per spec §1: an existing record folds
-        // multiplicatively with the new factor.
-        let mut img = HdrImage::from_f32(1, 1, vec![1.0, 1.0, 1.0]).unwrap();
-        img.header.exposure = Some(3.0);
-        assert!(img.adjust_exposure_factor(2.0));
-        assert_eq!(img.header.exposure, Some(6.0));
-        assert!((img.pixels()[0] - 2.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn adjust_exposure_preserves_scene_referred_radiance() {
-        // The whole point of recording the multiplier: the recovered
-        // scene radiance is invariant across the adjustment.
-        let mut img = HdrImage::from_f32(1, 1, vec![0.5, 0.25, 0.125]).unwrap();
-        img.header.exposure = Some(2.0);
-        let before = img.scene_referred_radiance_buffer();
-        assert!(img.adjust_exposure_stops(3));
-        let after = img.scene_referred_radiance_buffer();
-        for (b, a) in before.iter().zip(after.iter()) {
-            assert!((b - a).abs() < 1e-6, "{b} vs {a}");
-        }
-        // And recover_original_radiance lands on the same values.
-        img.recover_original_radiance();
-        for (b, a) in before.iter().zip(img.pixels().iter()) {
-            assert!((b - a).abs() < 1e-6, "{b} vs {a}");
-        }
-    }
-
-    #[test]
-    fn adjust_exposure_stops_round_trip_is_bit_exact() {
-        // 2^n multiplication only moves the f32 exponent field, so
-        // +n then -n restores every sample bit-for-bit.
-        let original = vec![0.3_f32, 1.7, 0.001, 250.0, 5e-20, 3e18];
-        let mut img = HdrImage::from_f32(2, 1, original.clone()).unwrap();
-        assert!(img.adjust_exposure_stops(5));
-        assert!(img.adjust_exposure_stops(-5));
-        for (o, p) in original.iter().zip(img.pixels().iter()) {
-            assert_eq!(o.to_bits(), p.to_bits(), "{o} vs {p}");
-        }
-        // The two stop records fold to exactly 1.0 (2^5 * 2^-5).
-        assert_eq!(img.header.exposure, Some(1.0));
-    }
-
-    #[test]
-    fn adjust_exposure_rejects_degenerate_factors() {
-        let original = vec![1.0_f32, 0.5, 0.25];
-        let mut img = HdrImage::from_f32(1, 1, original.clone()).unwrap();
-        for bad in [0.0_f32, -2.0, f32::NAN, f32::INFINITY] {
-            assert!(!img.adjust_exposure_factor(bad), "{bad} must be rejected");
-        }
-        // 2^stops overflows / underflows f32 beyond ~±126 stops.
-        assert!(!img.adjust_exposure_stops(1000));
-        assert!(!img.adjust_exposure_stops(-1000));
-        assert_eq!(img.pixels(), original);
-        assert!(img.header.exposure.is_none());
-    }
-
-    #[test]
-    fn adjust_exposure_unit_factor_and_zero_stops_are_no_ops() {
-        // factor 1.0 / stops 0 succeed but do not materialise an
-        // explicit EXPOSURE=1 record or touch the pixels.
-        let original = vec![1.0_f32, 0.5, 0.25];
-        let mut img = HdrImage::from_f32(1, 1, original.clone()).unwrap();
-        assert!(img.adjust_exposure_factor(1.0));
-        assert!(img.adjust_exposure_stops(0));
-        assert_eq!(img.pixels(), original);
-        assert!(img.header.exposure.is_none());
-        // With an existing record the slot is equally untouched.
-        img.header.exposure = Some(3.0);
-        assert!(img.adjust_exposure_stops(0));
-        assert_eq!(img.header.exposure, Some(3.0));
-    }
-
-    #[test]
-    fn apply_colorcorr_scales_each_channel_independently() {
-        let mut img = HdrImage::from_f32(2, 1, vec![1.0, 1.0, 1.0, 0.5, 0.25, 0.10]).unwrap();
-        img.header.colorcorr = Some([2.0, 4.0, 8.0]);
-        img.apply_colorcorr();
-        assert!(img.header.colorcorr.is_none(), "colorcorr slot not cleared");
-        // Pixel 0
-        assert!((img.pixels()[0] - 2.0).abs() < 1e-6);
-        assert!((img.pixels()[1] - 4.0).abs() < 1e-6);
-        assert!((img.pixels()[2] - 8.0).abs() < 1e-6);
-        // Pixel 1
-        assert!((img.pixels()[3] - 1.0).abs() < 1e-6);
-        assert!((img.pixels()[4] - 1.0).abs() < 1e-6);
-        assert!((img.pixels()[5] - 0.80).abs() < 1e-6);
-    }
-
-    #[test]
-    fn luminance_buffer_rgbe_matches_per_pixel_formula() {
-        // Three pixels at known radiance values; the buffer should be
-        // 179 * (0.265*R + 0.670*G + 0.065*B) for each.
-        let pixels = vec![1.0, 1.0, 1.0, 0.5, 0.25, 0.10, 0.0, 1.0, 0.0];
-        let img = HdrImage::from_f32(3, 1, pixels).unwrap();
-        let lum = img.luminance_buffer();
-        assert_eq!(lum.len(), 3);
-        // Pixel 0: 179 * 1.0 = 179.
-        assert!((lum[0] - 179.0).abs() < 1e-3);
-        // Pixel 1: 179 * (0.265*0.5 + 0.670*0.25 + 0.065*0.10)
-        let p1 = 179.0 * (0.265 * 0.5 + 0.670 * 0.25 + 0.065 * 0.10);
-        assert!((lum[1] - p1).abs() < 1e-2);
-        // Pixel 2: pure green, 179 * 0.670 = 119.93.
-        assert!((lum[2] - 179.0 * 0.670).abs() < 1e-2);
-    }
-
-    #[test]
-    fn luminance_buffer_xyze_skips_per_primary_projection() {
-        use crate::HdrFormat;
-        let pixels = vec![0.1, 0.5, 0.2, 0.3, 1.0, 0.4];
-        let mut img = HdrImage::from_f32(2, 1, pixels).unwrap();
-        img.header.format = HdrFormat::Xyze;
-        let lum = img.luminance_buffer();
-        // XYZE: luminance is the stored Y verbatim — per the staged
-        // spec's §"Physical interpretation" the Y primary is already
-        // lumens/sr/m², so no 179× efficacy factor is applied.
-        assert!((lum[0] - 0.5).abs() < 1e-6);
-        assert!((lum[1] - 1.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn scene_referred_luminance_equals_file_luminance_without_records() {
-        // No EXPOSURE / COLORCORR: scene-referred recovery is the
-        // identity, so the physical-luminance buffer must agree with the
-        // file-referred `luminance_buffer` exactly.
-        let pixels = vec![1.0, 0.5, 0.25, 0.1, 0.8, 0.3];
-        let img = HdrImage::from_f32(2, 1, pixels).unwrap();
-        assert!(img.header.exposure.is_none());
-        assert!(img.header.colorcorr.is_none());
-        let file = img.luminance_buffer();
-        let scene = img.scene_referred_luminance_buffer();
-        assert_eq!(file.len(), scene.len());
-        for (f, s) in file.iter().zip(scene.iter()) {
-            assert!((f - s).abs() < 1e-3, "{f} vs {s}");
-        }
-    }
-
-    #[test]
-    fn scene_referred_luminance_divides_out_exposure() {
-        // EXPOSURE=4 was baked in; stored pixel = radiance * 4. The
-        // physical luminance must be computed on radiance = stored / 4,
-        // i.e. exactly 1/4 of the file-referred luminance.
-        let pixels = vec![1.0, 1.0, 1.0];
-        let mut img = HdrImage::from_f32(1, 1, pixels).unwrap();
-        img.header.exposure = Some(4.0);
-        let scene = img.scene_referred_luminance_buffer();
-        // recovered = (0.25,0.25,0.25) ⇒ 179 * 0.25 = 44.75.
-        assert!((scene[0] - 179.0 * 0.25).abs() < 1e-2, "{}", scene[0]);
-        // Non-mutating: the header slot and pixels are untouched.
-        assert_eq!(img.header.exposure, Some(4.0));
-        assert!((img.pixels()[0] - 1.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn scene_referred_luminance_divides_out_colorcorr_per_channel() {
-        // COLORCORR=(2,4,5) was baked in; recover by the per-channel
-        // reciprocal before the 179*(0.265R+0.670G+0.065B) projection.
-        let pixels = vec![2.0, 4.0, 5.0];
-        let mut img = HdrImage::from_f32(1, 1, pixels).unwrap();
-        img.header.colorcorr = Some([2.0, 4.0, 5.0]);
-        let scene = img.scene_referred_luminance_buffer();
-        // recovered = (1,1,1) ⇒ 179 * (0.265+0.670+0.065) = 179.
-        assert!((scene[0] - 179.0).abs() < 1e-2, "{}", scene[0]);
-        assert_eq!(img.header.colorcorr, Some([2.0, 4.0, 5.0]));
-    }
-
-    #[test]
-    fn scene_referred_luminance_composes_exposure_and_colorcorr() {
-        // Both records present: divide by the EXPOSURE product *and* the
-        // per-channel COLORCORR triple before projecting.
-        let pixels = vec![6.0, 12.0, 15.0]; // = radiance(1,1,1) * 3 * (2,4,5)
-        let mut img = HdrImage::from_f32(1, 1, pixels).unwrap();
-        img.header.exposure = Some(3.0);
-        img.header.colorcorr = Some([2.0, 4.0, 5.0]);
-        let scene = img.scene_referred_luminance_buffer();
-        assert!((scene[0] - 179.0).abs() < 1e-2, "{}", scene[0]);
-    }
-
-    #[test]
-    fn scene_referred_luminance_xyze_uses_y_after_recovery() {
-        use crate::HdrFormat;
-        // XYZE: luminance is the recovered Y verbatim (no 179× — the
-        // stored Y is already photometric per the staged spec). COLORCORR
-        // applies to the three stored channels (X,Y,Z) in order, matching
-        // `recover_original_colorcorr`.
-        let pixels = vec![0.2, 2.0, 0.6]; // Y stored = 2.0
-        let mut img = HdrImage::from_f32(1, 1, pixels).unwrap();
-        img.header.format = HdrFormat::Xyze;
-        img.header.exposure = Some(2.0);
-        img.header.colorcorr = Some([1.0, 4.0, 1.0]);
-        let scene = img.scene_referred_luminance_buffer();
-        // recovered Y = 2.0 / 2.0 / 4.0 = 0.25.
-        assert!((scene[0] - 0.25).abs() < 1e-6, "{}", scene[0]);
-    }
-
-    #[test]
-    fn scene_referred_luminance_treats_degenerate_records_as_identity() {
-        // A zero / non-finite cumulative factor must not poison the
-        // buffer with NaN / ∞ — it is treated as "no recovery applied",
-        // matching recover_original_radiance / recover_original_colorcorr.
-        let pixels = vec![1.0, 1.0, 1.0];
-        let mut img = HdrImage::from_f32(1, 1, pixels).unwrap();
-        img.header.exposure = Some(0.0);
-        img.header.colorcorr = Some([f32::NAN, 1.0, 1.0]);
-        let scene = img.scene_referred_luminance_buffer();
-        assert!(scene[0].is_finite(), "{}", scene[0]);
-        // Identity recovery ⇒ same as the file-referred luminance.
-        assert!((scene[0] - 179.0).abs() < 1e-2, "{}", scene[0]);
-    }
-
-    #[test]
-    fn scene_referred_radiance_equals_pixels_without_records() {
-        // No EXPOSURE / COLORCORR: recovery is the identity, so the
-        // recovered RGB buffer equals the stored pixels exactly.
-        let pixels = vec![1.0, 0.5, 0.25, 0.1, 0.8, 0.3];
-        let img = HdrImage::from_f32(2, 1, pixels.clone()).unwrap();
-        assert!(img.header.exposure.is_none());
-        assert!(img.header.colorcorr.is_none());
-        let scene = img.scene_referred_radiance_buffer();
-        assert_eq!(scene.len(), pixels.len());
-        for (p, s) in pixels.iter().zip(scene.iter()) {
-            assert!((p - s).abs() < 1e-6, "{p} vs {s}");
-        }
-    }
-
-    #[test]
-    fn scene_referred_radiance_divides_out_exposure() {
-        // EXPOSURE=4 baked in: stored = radiance * 4. Recovered RGB must
-        // be exactly stored / 4 on every channel.
-        let pixels = vec![4.0, 2.0, 1.0];
-        let mut img = HdrImage::from_f32(1, 1, pixels).unwrap();
-        img.header.exposure = Some(4.0);
-        let scene = img.scene_referred_radiance_buffer();
-        assert!((scene[0] - 1.0).abs() < 1e-6, "{}", scene[0]);
-        assert!((scene[1] - 0.5).abs() < 1e-6, "{}", scene[1]);
-        assert!((scene[2] - 0.25).abs() < 1e-6, "{}", scene[2]);
-        // Non-mutating: header slot + pixels untouched.
-        assert_eq!(img.header.exposure, Some(4.0));
-        assert!((img.pixels()[0] - 4.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn scene_referred_radiance_divides_out_colorcorr_per_channel() {
-        // COLORCORR=(2,4,5): recover by the per-channel reciprocal.
-        let pixels = vec![2.0, 4.0, 5.0];
-        let mut img = HdrImage::from_f32(1, 1, pixels).unwrap();
-        img.header.colorcorr = Some([2.0, 4.0, 5.0]);
-        let scene = img.scene_referred_radiance_buffer();
-        assert!((scene[0] - 1.0).abs() < 1e-6, "{}", scene[0]);
-        assert!((scene[1] - 1.0).abs() < 1e-6, "{}", scene[1]);
-        assert!((scene[2] - 1.0).abs() < 1e-6, "{}", scene[2]);
-        assert_eq!(img.header.colorcorr, Some([2.0, 4.0, 5.0]));
-    }
-
-    #[test]
-    fn scene_referred_radiance_composes_exposure_and_colorcorr() {
-        // Both present: divide by the EXPOSURE product *and* the
-        // per-channel COLORCORR triple. stored = (1,1,1) * 3 * (2,4,5).
-        let pixels = vec![6.0, 12.0, 15.0];
-        let mut img = HdrImage::from_f32(1, 1, pixels).unwrap();
-        img.header.exposure = Some(3.0);
-        img.header.colorcorr = Some([2.0, 4.0, 5.0]);
-        let scene = img.scene_referred_radiance_buffer();
-        for c in &scene {
-            assert!((c - 1.0).abs() < 1e-6, "{c}");
-        }
-    }
-
-    #[test]
-    fn scene_referred_radiance_luminance_matches_luminance_buffer() {
-        // The luminance of the recovered RGB buffer (computed here via the
-        // public luminance helper) must equal `scene_referred_luminance_buffer`
-        // exactly — the two scene-referred views are derived from the same
-        // recovery factors.
-        let pixels = vec![6.0, 12.0, 15.0, 1.0, 2.0, 4.0];
-        let mut img = HdrImage::from_f32(2, 1, pixels).unwrap();
-        img.header.exposure = Some(3.0);
-        img.header.colorcorr = Some([2.0, 4.0, 5.0]);
-        let rgb = img.scene_referred_radiance_buffer();
-        let lum = img.scene_referred_luminance_buffer();
-        for (i, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
-            let l =
-                crate::xyz::luminance_lm_per_sr_per_m2([px[0], px[1], px[2]], img.header.format);
-            assert!((l - lum[i]).abs() < 1e-2, "pixel {i}: {l} vs {}", lum[i]);
-        }
-    }
-
-    #[test]
-    fn scene_referred_radiance_treats_degenerate_records_as_identity() {
-        // Zero / non-finite factors must not poison the buffer.
-        let pixels = vec![1.0, 1.0, 1.0];
-        let mut img = HdrImage::from_f32(1, 1, pixels).unwrap();
-        img.header.exposure = Some(0.0);
-        img.header.colorcorr = Some([f32::NAN, 1.0, 1.0]);
-        let scene = img.scene_referred_radiance_buffer();
-        for c in &scene {
-            assert!(c.is_finite(), "{c}");
-            assert!((c - 1.0).abs() < 1e-6, "{c}");
-        }
-    }
-
-    #[test]
-    fn effective_pixaspect_defaults_to_one_when_absent() {
-        // No PIXASPECT record → reference-manual default of 1.0.
-        let img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
-        assert!(img.header.pixaspect.is_none());
-        assert!((img.effective_pixaspect() - 1.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn effective_pixaspect_returns_header_value_when_set() {
-        let mut img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
-        img.header.pixaspect = Some(0.5);
-        assert!((img.effective_pixaspect() - 0.5).abs() < 1e-6);
-    }
-
-    #[test]
-    fn square_pixel_dimensions_identity_for_square_pixels() {
-        // No PIXASPECT record → square pixels → the displayed shape is
-        // exactly the sample-grid dimensions.
-        let img = HdrImage::from_f32(64, 48, vec![0.0; 64 * 48 * 3]).unwrap();
-        let (w, h) = img.square_pixel_dimensions();
-        assert!((w - 64.0).abs() < 1e-4);
-        assert!((h - 48.0).abs() < 1e-4);
-        // Naive sample-grid ratio and display ratio coincide for square
-        // pixels.
-        assert!((img.display_aspect_ratio() - 64.0 / 48.0).abs() < 1e-5);
-    }
-
-    #[test]
-    fn square_pixel_dimensions_stretches_height_by_pixaspect() {
-        // Spec §1: PIXASPECT = pixel height / pixel width. A factor of 2
-        // means each pixel is twice as tall as wide, so the displayed
-        // picture is twice as tall as the sample grid: width unchanged,
-        // height doubled.
-        let mut img = HdrImage::from_f32(100, 50, vec![0.0; 100 * 50 * 3]).unwrap();
-        img.header.pixaspect = Some(2.0);
-        let (w, h) = img.square_pixel_dimensions();
-        assert!((w - 100.0).abs() < 1e-4, "{w}");
-        assert!((h - 100.0).abs() < 1e-4, "{h}");
-    }
-
-    #[test]
-    fn square_pixel_dimensions_compresses_height_for_subunit_pixaspect() {
-        // PIXASPECT < 1 → pixels wider than tall → displayed height is a
-        // fraction of the sample-grid height.
-        let mut img = HdrImage::from_f32(80, 80, vec![0.0; 80 * 80 * 3]).unwrap();
-        img.header.pixaspect = Some(0.5);
-        let (w, h) = img.square_pixel_dimensions();
-        assert!((w - 80.0).abs() < 1e-4, "{w}");
-        assert!((h - 40.0).abs() < 1e-4, "{h}");
-    }
-
-    #[test]
-    fn display_aspect_ratio_differs_from_sample_grid_for_nonsquare_pixels() {
-        // Spec §1 warns PIXASPECT is "Not the image aspect ratio". A
-        // square 512×512 sample grid stored with PIXASPECT=2 should be
-        // shown at a 1:2 (wide:tall) display ratio = 0.5, even though the
-        // naive grid ratio is 1.0.
-        let mut img = HdrImage::from_f32(512, 512, vec![0.0; 512 * 512 * 3]).unwrap();
-        img.header.pixaspect = Some(2.0);
-        assert!((img.display_aspect_ratio() - 0.5).abs() < 1e-5);
-        // The sample grid itself stays square.
-        assert_eq!((img.width, img.height), (512, 512));
-    }
-
-    #[test]
-    fn square_pixel_dimensions_folds_cumulative_pixaspect_product() {
-        // The decoder folds multiple PIXASPECT= records into the running
-        // product in header.pixaspect, so the helper sees the combined
-        // factor (here 0.5 * 4.0 = 2.0).
-        let mut img = HdrImage::from_f32(10, 30, vec![0.0; 10 * 30 * 3]).unwrap();
-        img.header.pixaspect = Some(0.5 * 4.0);
-        let (w, h) = img.square_pixel_dimensions();
-        assert!((w - 10.0).abs() < 1e-4, "{w}");
-        assert!((h - 60.0).abs() < 1e-4, "{h}");
-    }
-
-    #[test]
-    fn square_pixel_dimensions_degenerate_pixaspect_is_identity() {
-        // A 0.0 or non-finite cumulative factor is treated as the 1.0
-        // identity (the permissive handling the recover_* helpers use), so
-        // a malformed PIXASPECT can never produce a 0 / non-finite display
-        // size.
-        for bad in [0.0_f32, f32::NAN, f32::INFINITY, -1.0] {
-            let mut img = HdrImage::from_f32(20, 10, vec![0.0; 20 * 10 * 3]).unwrap();
-            img.header.pixaspect = Some(bad);
-            let (w, h) = img.square_pixel_dimensions();
-            assert!(w.is_finite() && h.is_finite(), "bad={bad}");
-            assert!((w - 20.0).abs() < 1e-4, "bad={bad} w={w}");
-            assert!((h - 10.0).abs() < 1e-4, "bad={bad} h={h}");
-            assert!(img.display_aspect_ratio().is_finite());
-        }
-    }
-
-    #[test]
-    fn display_aspect_ratio_zero_height_returns_one() {
-        // Degenerate zero-height picture: no sensible ratio exists, so the
-        // helper returns 1.0 rather than a non-finite value.
-        let img = degenerate(8, 0);
-        assert_eq!(img.display_aspect_ratio(), 1.0);
-        let (w, h) = img.square_pixel_dimensions();
-        assert!((w - 8.0).abs() < 1e-4);
-        assert_eq!(h, 0.0);
-    }
-
-    #[test]
-    fn apply_colorcorr_unit_vector_is_a_no_op() {
-        let mut img = HdrImage::from_f32(1, 1, vec![0.7, 0.5, 0.3]).unwrap();
-        img.header.colorcorr = Some([1.0, 1.0, 1.0]);
-        img.apply_colorcorr();
-        assert!(img.header.colorcorr.is_none());
-        assert!((img.pixels()[0] - 0.7).abs() < 1e-6);
-        assert!((img.pixels()[1] - 0.5).abs() < 1e-6);
-        assert!((img.pixels()[2] - 0.3).abs() < 1e-6);
-    }
-
-    #[test]
-    fn effective_primaries_defaults_to_radiance_when_absent() {
-        // No PRIMARIES record → reference-manual default: Greg Ward's
-        // original Radiance primaries with an equal-energy white
-        // (`0.640 0.330 0.290 0.600 0.150 0.060 0.333 0.333`).
-        let img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
-        assert!(img.header.primaries.is_none());
-        let p = img.effective_primaries();
-        assert!((p.red.0 - 0.640).abs() < 1e-5);
-        assert!((p.red.1 - 0.330).abs() < 1e-5);
-        assert!((p.green.0 - 0.290).abs() < 1e-5);
-        assert!((p.green.1 - 0.600).abs() < 1e-5);
-        assert!((p.blue.0 - 0.150).abs() < 1e-5);
-        assert!((p.blue.1 - 0.060).abs() < 1e-5);
-        // Equal-energy white: x = y = 1/3.
-        assert!((p.white.0 - 1.0 / 3.0).abs() < 1e-5);
-        assert!((p.white.1 - 1.0 / 3.0).abs() < 1e-5);
-        // Exact match against the `Primaries::RADIANCE` constant: the
-        // helper is a substitution, not a reconstruction.
-        assert_eq!(p, Primaries::RADIANCE);
-    }
-
-    #[test]
-    fn effective_primaries_returns_header_value_when_set() {
-        // When the file declared a PRIMARIES record the helper must
-        // return that value verbatim, NOT the reference-manual default.
-        let mut img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
-        img.header.primaries = Some(Primaries::SRGB);
-        let p = img.effective_primaries();
-        assert_eq!(p, Primaries::SRGB);
-        // Pin the sRGB-specific value (D65 white at 0.3127, 0.3290)
-        // so a future swap of the constants is caught by this test.
-        assert!((p.white.0 - 0.3127).abs() < 1e-5);
-        assert!((p.white.1 - 0.3290).abs() < 1e-5);
-    }
-
-    #[test]
-    fn recover_original_radiance_divides_pixels_and_clears_header() {
-        // Per the staged spec: stored = original × EXPOSURE; recover
-        // original by dividing. With EXPOSURE=0.5 the stored 0.5 maps
-        // back to a scene-referred 1.0; the stored 0.25 maps back to
-        // 0.5. The slot is cleared after recovery.
-        let mut img = HdrImage::from_f32(1, 2, vec![0.5, 0.25, 0.125, 1.0, 0.5, 0.25]).unwrap();
-        img.header.exposure = Some(0.5);
-        img.recover_original_radiance();
-        assert!(
-            img.header.exposure.is_none(),
-            "exposure slot not cleared after recovery"
-        );
-        // Pixel 0: 0.5 / 0.5 = 1.0
-        assert!((img.pixels()[0] - 1.0).abs() < 1e-6);
-        assert!((img.pixels()[1] - 0.5).abs() < 1e-6);
-        assert!((img.pixels()[2] - 0.25).abs() < 1e-6);
-        // Pixel 1: 1.0 / 0.5 = 2.0
-        assert!((img.pixels()[3] - 2.0).abs() < 1e-6);
-        assert!((img.pixels()[4] - 1.0).abs() < 1e-6);
-        assert!((img.pixels()[5] - 0.5).abs() < 1e-6);
-        // Second call is a no-op (slot already None).
-        img.recover_original_radiance();
-        assert!((img.pixels()[0] - 1.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn recover_original_radiance_with_none_does_nothing() {
-        // Spec: "No EXPOSURE ⇒ none applied." Method is a no-op when the
-        // slot is absent.
-        let mut img = HdrImage::from_f32(1, 1, vec![1.0, 0.5, 0.25]).unwrap();
-        assert!(img.header.exposure.is_none());
-        img.recover_original_radiance();
-        assert!((img.pixels()[0] - 1.0).abs() < 1e-6);
-        assert!((img.pixels()[1] - 0.5).abs() < 1e-6);
-        assert!((img.pixels()[2] - 0.25).abs() < 1e-6);
-    }
-
-    #[test]
-    fn recover_original_radiance_unit_factor_is_a_no_op() {
-        // EXPOSURE=1.0: division by 1.0 is the identity. Pixels stay
-        // untouched, the slot is still cleared.
-        let mut img = HdrImage::from_f32(1, 1, vec![0.5, 0.25, 0.125]).unwrap();
-        img.header.exposure = Some(1.0);
-        img.recover_original_radiance();
-        assert!(img.header.exposure.is_none());
-        assert!((img.pixels()[0] - 0.5).abs() < 1e-6);
-        assert!((img.pixels()[1] - 0.25).abs() < 1e-6);
-        assert!((img.pixels()[2] - 0.125).abs() < 1e-6);
-    }
-
-    #[test]
-    fn recover_original_radiance_zero_factor_does_not_blow_up() {
-        // A literal EXPOSURE=0 record is degenerate (division would
-        // produce non-finite values). The method clears the slot but
-        // leaves the pixels untouched rather than emitting NaN/inf.
-        let mut img = HdrImage::from_f32(1, 1, vec![0.5, 0.25, 0.125]).unwrap();
-        img.header.exposure = Some(0.0);
-        img.recover_original_radiance();
-        assert!(img.header.exposure.is_none());
-        assert!(img.pixels()[0].is_finite());
-        assert!((img.pixels()[0] - 0.5).abs() < 1e-6);
-        assert!((img.pixels()[1] - 0.25).abs() < 1e-6);
-        assert!((img.pixels()[2] - 0.125).abs() < 1e-6);
-    }
-
-    #[test]
-    fn recover_original_radiance_inverts_apply_exposure() {
-        // apply_exposure multiplies, recover_original_radiance divides.
-        // Round-trip through both should land back at the original
-        // float buffer within f32 precision.
-        let original = vec![0.7_f32, 0.5, 0.3, 0.4, 0.25, 0.15];
-        let mut img = HdrImage::from_f32(2, 1, original.clone()).unwrap();
-        img.header.exposure = Some(0.5);
-        img.apply_exposure();
-        // After apply: header None, pixels multiplied.
-        img.header.exposure = Some(0.5);
-        img.recover_original_radiance();
-        for (i, (&a, &b)) in original.iter().zip(img.pixels().iter()).enumerate() {
-            assert!((a - b).abs() < 1e-6, "pixel {i}: {a} vs {b}");
-        }
-    }
-
-    #[test]
-    fn recover_original_radiance_undoes_stacked_exposures() {
-        // The decoder folds multiple EXPOSURE records into the running
-        // product, so a single division by that product undoes the
-        // whole stack — this matches the spec wording "divide file
-        // values by the product of all EXPOSURE settings". Stored
-        // values came from original × (0.5 × 0.25) = original × 0.125;
-        // dividing by 0.125 should recover original.
-        let mut img = HdrImage::from_f32(1, 1, vec![0.125, 0.0625, 0.03125]).unwrap();
-        img.header.exposure = Some(0.5 * 0.25);
-        img.recover_original_radiance();
-        assert!(img.header.exposure.is_none());
-        assert!((img.pixels()[0] - 1.0).abs() < 1e-5);
-        assert!((img.pixels()[1] - 0.5).abs() < 1e-5);
-        assert!((img.pixels()[2] - 0.25).abs() < 1e-5);
-    }
-
-    #[test]
-    fn recover_original_colorcorr_divides_per_channel_and_clears_header() {
-        // Stored channels = original × COLORCORR. With COLORCORR=2,4,8,
-        // the stored (2.0, 4.0, 8.0) maps back to (1.0, 1.0, 1.0).
-        let mut img = HdrImage::from_f32(2, 1, vec![2.0, 4.0, 8.0, 1.0, 2.0, 4.0]).unwrap();
-        img.header.colorcorr = Some([2.0, 4.0, 8.0]);
-        img.recover_original_colorcorr();
-        assert!(
-            img.header.colorcorr.is_none(),
-            "colorcorr slot not cleared after recovery"
-        );
-        // Pixel 0: (2/2, 4/4, 8/8) = (1, 1, 1)
-        assert!((img.pixels()[0] - 1.0).abs() < 1e-6);
-        assert!((img.pixels()[1] - 1.0).abs() < 1e-6);
-        assert!((img.pixels()[2] - 1.0).abs() < 1e-6);
-        // Pixel 1: (1/2, 2/4, 4/8) = (0.5, 0.5, 0.5)
-        assert!((img.pixels()[3] - 0.5).abs() < 1e-6);
-        assert!((img.pixels()[4] - 0.5).abs() < 1e-6);
-        assert!((img.pixels()[5] - 0.5).abs() < 1e-6);
-    }
-
-    #[test]
-    fn recover_original_colorcorr_with_none_does_nothing() {
-        let mut img = HdrImage::from_f32(1, 1, vec![0.7, 0.5, 0.3]).unwrap();
-        assert!(img.header.colorcorr.is_none());
-        img.recover_original_colorcorr();
-        assert!((img.pixels()[0] - 0.7).abs() < 1e-6);
-        assert!((img.pixels()[1] - 0.5).abs() < 1e-6);
-        assert!((img.pixels()[2] - 0.3).abs() < 1e-6);
-    }
-
-    #[test]
-    fn recover_original_colorcorr_unit_vector_is_a_no_op() {
-        let mut img = HdrImage::from_f32(1, 1, vec![0.7, 0.5, 0.3]).unwrap();
-        img.header.colorcorr = Some([1.0, 1.0, 1.0]);
-        img.recover_original_colorcorr();
-        assert!(img.header.colorcorr.is_none());
-        assert!((img.pixels()[0] - 0.7).abs() < 1e-6);
-        assert!((img.pixels()[1] - 0.5).abs() < 1e-6);
-        assert!((img.pixels()[2] - 0.3).abs() < 1e-6);
-    }
-
-    #[test]
-    fn recover_original_colorcorr_zero_component_does_not_blow_up() {
-        // Any zero component is degenerate (division produces non-finite
-        // values). Clear the slot, leave pixels untouched.
-        let mut img = HdrImage::from_f32(1, 1, vec![0.5, 0.25, 0.125]).unwrap();
-        img.header.colorcorr = Some([2.0, 0.0, 4.0]);
-        img.recover_original_colorcorr();
-        assert!(img.header.colorcorr.is_none());
-        for &v in &img.pixels() {
-            assert!(v.is_finite());
-        }
-        assert!((img.pixels()[0] - 0.5).abs() < 1e-6);
-        assert!((img.pixels()[1] - 0.25).abs() < 1e-6);
-        assert!((img.pixels()[2] - 0.125).abs() < 1e-6);
-    }
-
-    #[test]
-    fn recover_original_colorcorr_inverts_apply_colorcorr() {
-        let original = vec![0.6_f32, 0.4, 0.2];
-        let mut img = HdrImage::from_f32(1, 1, original.clone()).unwrap();
-        img.header.colorcorr = Some([2.0, 4.0, 8.0]);
-        img.apply_colorcorr();
-        // Restore the slot and recover.
-        img.header.colorcorr = Some([2.0, 4.0, 8.0]);
-        img.recover_original_colorcorr();
-        for (a, b) in original.iter().zip(img.pixels().iter()) {
-            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
-        }
-    }
-
-    #[test]
-    fn recover_scene_referred_radiance_divides_both_and_clears_slots() {
-        // stored = radiance(1,1,1) * EXPOSURE(3) * COLORCORR(2,4,5).
-        let pixels = vec![6.0, 12.0, 15.0];
-        let mut img = HdrImage::from_f32(1, 1, pixels).unwrap();
-        img.header.exposure = Some(3.0);
-        img.header.colorcorr = Some([2.0, 4.0, 5.0]);
-        img.recover_scene_referred_radiance();
-        for c in &img.pixels() {
-            assert!((c - 1.0).abs() < 1e-6, "{c}");
-        }
-        assert!(img.header.exposure.is_none(), "exposure slot not cleared");
-        assert!(img.header.colorcorr.is_none(), "colorcorr slot not cleared");
-    }
-
-    #[test]
-    fn recover_scene_referred_radiance_matches_buffer_view() {
-        // The in-place mutator leaves the buffer holding the same values
-        // the non-mutating `scene_referred_radiance_buffer` returns.
-        let pixels = vec![6.0, 12.0, 15.0, 1.0, 2.0, 4.0];
-        let mut img = HdrImage::from_f32(2, 1, pixels).unwrap();
-        img.header.exposure = Some(3.0);
-        img.header.colorcorr = Some([2.0, 4.0, 5.0]);
-        let expect = img.scene_referred_radiance_buffer();
-        img.recover_scene_referred_radiance();
-        assert_eq!(img.pixels().len(), expect.len());
-        for (a, b) in img.pixels().iter().zip(expect.iter()) {
-            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
-        }
-    }
-
-    #[test]
-    fn recover_scene_referred_radiance_with_no_records_is_a_noop() {
-        let pixels = vec![1.0, 0.5, 0.25];
-        let mut img = HdrImage::from_f32(1, 1, pixels.clone()).unwrap();
-        img.recover_scene_referred_radiance();
-        for (a, b) in pixels.iter().zip(img.pixels().iter()) {
-            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
-        }
-    }
-
-    #[test]
-    fn recover_scene_referred_radiance_degenerate_factor_clears_without_poisoning() {
-        // A zero exposure / NaN colorcorr component is a no-op division
-        // but still clears the slot — the buffer must stay finite.
-        let pixels = vec![1.0, 1.0, 1.0];
-        let mut img = HdrImage::from_f32(1, 1, pixels).unwrap();
-        img.header.exposure = Some(0.0);
-        img.header.colorcorr = Some([f32::NAN, 1.0, 1.0]);
-        img.recover_scene_referred_radiance();
-        for c in &img.pixels() {
-            assert!(c.is_finite() && (c - 1.0).abs() < 1e-6, "{c}");
-        }
-        assert!(img.header.exposure.is_none());
-        assert!(img.header.colorcorr.is_none());
-        // Idempotent: a second call does nothing.
-        img.recover_scene_referred_radiance();
-        for c in &img.pixels() {
-            assert!((c - 1.0).abs() < 1e-6, "{c}");
-        }
-    }
-
-    #[test]
-    fn recover_scene_referred_radiance_inverts_apply_chain() {
-        // apply_exposure + apply_colorcorr fold the factors in;
-        // recover_scene_referred_radiance is their composed inverse.
-        let original = vec![0.6_f32, 0.4, 0.2];
-        let mut img = HdrImage::from_f32(1, 1, original.clone()).unwrap();
-        img.header.exposure = Some(3.0);
-        img.header.colorcorr = Some([2.0, 4.0, 8.0]);
-        img.apply_exposure();
-        img.apply_colorcorr();
-        // Restore the slots so the recover step has factors to undo.
-        img.header.exposure = Some(3.0);
-        img.header.colorcorr = Some([2.0, 4.0, 8.0]);
-        img.recover_scene_referred_radiance();
-        for (a, b) in original.iter().zip(img.pixels().iter()) {
-            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
-        }
-    }
-
-    #[test]
-    fn effective_gamma_defaults_to_one_when_absent() {
-        // Staged spec: "when no GAMMA= line is present, the value is taken
-        // to be 1.0" — the linear identity.
-        let img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
-        assert!(img.header.gamma.is_none());
-        assert!((img.effective_gamma() - 1.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn effective_gamma_returns_header_value_and_does_not_perturb_slot() {
-        let mut img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
-        img.header.gamma = Some(2.2);
-        assert!((img.effective_gamma() - 2.2).abs() < 1e-6);
-        // Inspector contract: reading must not clear the slot.
-        assert_eq!(img.header.gamma, Some(2.2));
-    }
-
-    #[test]
-    fn linearize_gamma_applies_power_and_clears_slot() {
-        // stored^g per channel; g=2.0 squares each channel.
-        let mut img = HdrImage::from_f32(1, 1, vec![0.5, 0.25, 0.1]).unwrap();
-        img.header.gamma = Some(2.0);
-        img.linearize_gamma();
-        let expect = [0.25_f32, 0.0625, 0.01];
-        for (a, b) in img.pixels().iter().zip(expect.iter()) {
-            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
-        }
-        assert!(img.header.gamma.is_none(), "gamma slot not cleared");
-        // Idempotent: a second call is a no-op.
-        img.linearize_gamma();
-        for (a, b) in img.pixels().clone().iter().zip(expect.iter()) {
-            assert!((a - b).abs() < 1e-6);
-        }
-    }
-
-    #[test]
-    fn linearize_gamma_identity_and_degenerate_are_noop_but_clear() {
-        // g == 1.0 and any degenerate exponent leave the pixels untouched;
-        // the slot is still cleared (matching the recover_* contract) and a
-        // negative channel is passed through verbatim rather than NaN'd.
-        for g in [1.0_f32, 0.0, -2.0, f32::NAN, f32::INFINITY] {
-            let pixels = vec![0.5_f32, -0.25, 0.0];
-            let mut img = HdrImage::from_f32(1, 1, pixels.clone()).unwrap();
-            img.header.gamma = Some(g);
-            img.linearize_gamma();
-            for (a, b) in img.pixels().iter().zip(pixels.iter()) {
-                assert!((a - b).abs() < 1e-6, "g={g}: {a} vs {b}");
-            }
-            assert!(img.header.gamma.is_none(), "g={g}: slot not cleared");
-        }
-    }
-
-    #[test]
-    fn linear_radiance_buffer_matches_mutator_and_preserves_slot() {
-        let pixels = vec![0.5_f32, 0.25, 0.1, 0.8, 0.4, 0.2];
-        let mut img = HdrImage::from_f32(2, 1, pixels).unwrap();
-        img.header.gamma = Some(2.4);
-        let buf = img.linear_radiance_buffer();
-        // Non-mutating: slot and pixels untouched.
-        assert_eq!(img.header.gamma, Some(2.4));
-        let mut mutated = img.clone();
-        mutated.linearize_gamma();
-        assert_eq!(buf.len(), mutated.pixels().len());
-        for (a, b) in buf.iter().zip(mutated.pixels().iter()) {
-            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
-        }
-    }
-
-    #[test]
-    fn linear_radiance_buffer_absent_gamma_equals_pixels() {
-        let img = HdrImage::from_f32(1, 1, vec![0.6, 0.4, 0.2]).unwrap();
-        assert_eq!(img.linear_radiance_buffer(), img.pixels());
-    }
-
-    #[test]
-    fn recover_linear_scene_referred_radiance_linearises_then_divides() {
-        // stored = (radiance^(1/g)) * EXPOSURE * COLORCORR. With radiance
-        // (1,1,1), g=2 ⇒ radiance^(1/2)=1, so stored = EXPOSURE*COLORCORR.
-        // Recovery must return (1,1,1) and clear all three slots.
-        let mut img = HdrImage::from_f32(1, 1, vec![6.0, 12.0, 15.0]).unwrap();
-        img.header.gamma = Some(2.0);
-        img.header.exposure = Some(3.0);
-        img.header.colorcorr = Some([2.0, 4.0, 5.0]);
-        // Pre-image: linearise (square) then divide. 6^2=36 /(3*2)=6...
-        // Use a cleaner construction: pick stored so stored^2 / (E*CC)=1.
-        // stored = sqrt(E*CC): sqrt(6)=2.449.., sqrt(12)=3.464.., sqrt(15)=3.873..
-        img.replace_pixels(1, 1, vec![6.0_f32.sqrt(), 12.0_f32.sqrt(), 15.0_f32.sqrt()]);
-        img.recover_linear_scene_referred_radiance();
-        for c in &img.pixels() {
-            assert!((c - 1.0).abs() < 1e-5, "{c}");
-        }
-        assert!(img.header.gamma.is_none());
-        assert!(img.header.exposure.is_none());
-        assert!(img.header.colorcorr.is_none());
-    }
-
-    #[test]
-    fn recover_linear_scene_referred_radiance_matches_buffer_view() {
-        let pixels = vec![0.7_f32, 0.5, 0.3, 0.9, 0.6, 0.2];
-        let mut img = HdrImage::from_f32(2, 1, pixels).unwrap();
-        img.header.gamma = Some(2.2);
-        img.header.exposure = Some(1.5);
-        img.header.colorcorr = Some([1.1, 0.9, 1.05]);
-        let expect = img.linear_scene_referred_radiance_buffer();
-        img.recover_linear_scene_referred_radiance();
-        assert_eq!(img.pixels().len(), expect.len());
-        for (a, b) in img.pixels().iter().zip(expect.iter()) {
-            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
-        }
-    }
-
-    #[test]
-    fn linear_scene_referred_buffer_no_gamma_equals_scene_referred() {
-        // Without GAMMA the gamma-aware buffer must equal the plain
-        // EXPOSURE/COLORCORR recovery buffer.
-        let pixels = vec![6.0_f32, 12.0, 15.0, 1.0, 2.0, 4.0];
-        let mut img = HdrImage::from_f32(2, 1, pixels).unwrap();
-        img.header.exposure = Some(3.0);
-        img.header.colorcorr = Some([2.0, 4.0, 5.0]);
-        let plain = img.scene_referred_radiance_buffer();
-        let gamma_aware = img.linear_scene_referred_radiance_buffer();
-        assert_eq!(plain.len(), gamma_aware.len());
-        for (a, b) in plain.iter().zip(gamma_aware.iter()) {
-            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
-        }
-    }
-
-    #[test]
-    fn linear_scene_referred_luminance_no_gamma_equals_plain() {
-        // Without GAMMA the gamma-aware luminance buffer must match the
-        // plain scene-referred luminance buffer.
-        let pixels = vec![0.6_f32, 0.4, 0.2, 0.9, 0.5, 0.1];
-        let mut img = HdrImage::from_f32(2, 1, pixels).unwrap();
-        img.header.exposure = Some(2.0);
-        img.header.colorcorr = Some([1.2, 0.8, 1.0]);
-        let plain = img.scene_referred_luminance_buffer();
-        let gamma_aware = img.linear_scene_referred_luminance_buffer();
-        assert_eq!(plain.len(), gamma_aware.len());
-        for (a, b) in plain.iter().zip(gamma_aware.iter()) {
-            assert!((a - b).abs() < 1e-4, "{a} vs {b}");
-        }
-    }
-
-    #[test]
-    fn linear_scene_referred_luminance_linearises_before_projecting() {
-        // A GAMMA-carrying picture: the luminance must be computed from
-        // stored^g, not from the raw stored channels. g=2 squares each
-        // channel before the 179*(0.265R+0.670G+0.065B) projection.
-        let stored = vec![0.5_f32, 0.5, 0.5];
-        let mut img = HdrImage::from_f32(1, 1, stored).unwrap();
-        img.header.gamma = Some(2.0);
-        let lum = img.linear_scene_referred_luminance_buffer();
-        // linear channel = 0.25 each ⇒ 179 * 0.25 * (0.265+0.670+0.065)=179*0.25.
-        let expect = 179.0 * 0.25 * (0.265 + 0.670 + 0.065);
-        assert!((lum[0] - expect).abs() < 1e-2, "{} vs {expect}", lum[0]);
-        // Non-mutating: slot survives.
-        assert_eq!(img.header.gamma, Some(2.0));
-    }
-
-    #[test]
-    fn apply_gamma_encoding_inverts_linearize_gamma() {
-        // Round-trip: encode a linear buffer with g then linearise back.
-        let original = vec![0.6_f32, 0.4, 0.2, 0.9, 0.1, 0.05];
-        let mut img = HdrImage::from_f32(2, 1, original.clone()).unwrap();
-        assert!(img.apply_gamma_encoding(2.2));
-        assert_eq!(img.header.gamma, Some(2.2));
-        // Encoded buffer differs from the linear original.
-        assert!(
-            img.pixels()
-                .iter()
-                .zip(original.iter())
-                .any(|(a, b)| (a - b).abs() > 1e-3)
-        );
-        img.linearize_gamma();
-        for (a, b) in img.pixels().iter().zip(original.iter()) {
-            assert!((a - b).abs() < 1e-5, "{a} vs {b}");
-        }
-        assert!(img.header.gamma.is_none());
-    }
-
-    #[test]
-    fn apply_gamma_encoding_rejects_degenerate_and_records_unit() {
-        let mut img = HdrImage::from_f32(1, 1, vec![0.5, 0.4, 0.3]).unwrap();
-        for g in [0.0_f32, -1.0, f32::NAN, f32::INFINITY] {
-            let before = img.pixels().clone();
-            assert!(!img.apply_gamma_encoding(g), "g={g} should reject");
-            assert_eq!(img.pixels(), before, "g={g} must leave pixels untouched");
-            assert!(img.header.gamma.is_none(), "g={g} must not record");
-        }
-        // Exact 1.0 is the identity but still records GAMMA=1.
-        let before = img.pixels().clone();
-        assert!(img.apply_gamma_encoding(1.0));
-        assert_eq!(img.pixels(), before);
-        assert_eq!(img.header.gamma, Some(1.0));
-    }
-
-    #[test]
-    fn effective_exposure_defaults_to_one_when_absent() {
-        // Spec: "No EXPOSURE ⇒ none applied." Helper returns 1.0 (the
-        // identity multiplier) when the slot is None.
-        let img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
-        assert!(img.header.exposure.is_none());
-        assert!((img.effective_exposure() - 1.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn effective_exposure_returns_header_value_when_set() {
-        // When the file declared (or the decoder folded multiple records
-        // into) an EXPOSURE= value, the helper returns it verbatim.
-        let mut img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
-        img.header.exposure = Some(0.5);
-        assert!((img.effective_exposure() - 0.5).abs() < 1e-6);
-    }
-
-    #[test]
-    fn effective_exposure_returns_explicit_one_when_set() {
-        // An explicit `EXPOSURE=1.0` and the no-record case both produce
-        // 1.0 — the helper intentionally collapses both to the identity
-        // factor because the multiplicative semantics are identical. The
-        // caller that needs to distinguish "file declared it" from "file
-        // omitted it" matches on header.exposure directly.
-        let mut img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
-        img.header.exposure = Some(1.0);
-        assert!((img.effective_exposure() - 1.0).abs() < 1e-6);
-        assert_eq!(img.header.exposure, Some(1.0));
-    }
-
-    #[test]
-    fn effective_exposure_does_not_perturb_header_slot() {
-        // The helper reads the slot — it must not clear it (the
-        // typed-slot inspector contract). Verified by re-reading the
-        // header field after the call.
-        let mut img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
-        img.header.exposure = Some(2.5);
-        let _ = img.effective_exposure();
-        assert_eq!(img.header.exposure, Some(2.5));
-    }
-
-    #[test]
-    fn effective_colorcorr_defaults_to_unit_triple_when_absent() {
-        // Spec: COLORCORR "should have unit brightness so it does not
-        // change overall brightness"; absent record ⇒ the per-channel
-        // identity triple [1.0, 1.0, 1.0].
-        let img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
-        assert!(img.header.colorcorr.is_none());
-        let c = img.effective_colorcorr();
-        assert!((c[0] - 1.0).abs() < 1e-6);
-        assert!((c[1] - 1.0).abs() < 1e-6);
-        assert!((c[2] - 1.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn effective_colorcorr_returns_header_value_when_set() {
-        let mut img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
-        img.header.colorcorr = Some([2.0, 4.0, 8.0]);
-        let c = img.effective_colorcorr();
-        assert!((c[0] - 2.0).abs() < 1e-6);
-        assert!((c[1] - 4.0).abs() < 1e-6);
-        assert!((c[2] - 8.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn effective_colorcorr_returns_explicit_unit_triple_when_set() {
-        // Explicit `COLORCORR=1 1 1` and absent-record both produce
-        // [1, 1, 1]. The helper folds them; callers needing the
-        // distinction match the typed slot.
-        let mut img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
-        img.header.colorcorr = Some([1.0, 1.0, 1.0]);
-        let c = img.effective_colorcorr();
-        assert!((c[0] - 1.0).abs() < 1e-6);
-        assert!((c[1] - 1.0).abs() < 1e-6);
-        assert!((c[2] - 1.0).abs() < 1e-6);
-        assert_eq!(img.header.colorcorr, Some([1.0, 1.0, 1.0]));
-    }
-
-    #[test]
-    fn effective_colorcorr_does_not_perturb_header_slot() {
-        let mut img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
-        img.header.colorcorr = Some([0.7, 0.5, 0.3]);
-        let _ = img.effective_colorcorr();
-        assert_eq!(img.header.colorcorr, Some([0.7, 0.5, 0.3]));
-    }
-
-    #[test]
-    fn effective_primaries_is_idempotent_with_record_roundtrip() {
-        // The default Radiance primaries must survive the on-disk
-        // PRIMARIES record round-trip without drift, so a caller that
-        // re-encodes with `header.primaries = Some(effective)` and
-        // re-decodes recovers the same chromaticities.
-        let img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
-        let p = img.effective_primaries();
-        let s = p.to_record_string();
-        let back = Primaries::from_record_str(&s).expect("PRIMARIES round-trip parse");
-        assert!((back.red.0 - p.red.0).abs() < 1e-5);
-        assert!((back.green.0 - p.green.0).abs() < 1e-5);
-        assert!((back.blue.0 - p.blue.0).abs() < 1e-5);
-        assert!((back.white.0 - p.white.0).abs() < 1e-5);
-        assert!((back.white.1 - p.white.1).abs() < 1e-5);
-    }
-
-    // -- Geometric reorientation of the displayed buffer (§2 matrix) --
-
-    /// Build a `w × h` picture whose every pixel carries its own `(x, y)`
-    /// in the R and G channels (B held at a constant marker). This makes a
-    /// geometric permutation directly auditable: after a transform the
-    /// pixel at output `(ox, oy)` must carry the source `(x, y)` the
-    /// coordinate model predicts.
-    fn coord_image(w: u32, h: u32) -> HdrImage {
-        let mut pixels = Vec::with_capacity((w * h * 3) as usize);
-        for y in 0..h {
-            for x in 0..w {
-                pixels.push(x as f32);
-                pixels.push(y as f32);
-                pixels.push(0.5);
-            }
-        }
-        HdrImage::from_f32(w, h, pixels).unwrap()
-    }
-
-    /// Coordinate ground-truth model, mirrored from the header-module test
-    /// (kept independent of the buffer permutation under test).
-    fn model_dst(op: GeometricOp, x: i64, y: i64, w: i64, h: i64) -> (i64, i64, i64, i64) {
-        match op {
-            GeometricOp::Identity => (x, y, w, h),
-            GeometricOp::FlipHorizontal => (w - 1 - x, y, w, h),
-            GeometricOp::FlipVertical => (x, h - 1 - y, w, h),
-            GeometricOp::Rotate180 => (w - 1 - x, h - 1 - y, w, h),
-            GeometricOp::Rotate90Cw => (h - 1 - y, x, h, w),
-            GeometricOp::Rotate90Ccw => (y, w - 1 - x, h, w),
-            GeometricOp::Transpose => (y, x, h, w),
-            GeometricOp::AntiTranspose => (h - 1 - y, w - 1 - x, h, w),
-        }
-    }
-
-    fn pixel_at(img: &HdrImage, x: u32, y: u32) -> [f32; 3] {
-        let off = ((y * img.width + x) * 3) as usize;
-        [
-            img.pixels()[off],
-            img.pixels()[off + 1],
-            img.pixels()[off + 2],
-        ]
-    }
-
-    #[test]
-    fn apply_geometric_matches_coordinate_model_for_every_op() {
-        // A non-square, content-asymmetric picture so a stray transpose,
-        // mirror, or dimension swap is observable.
-        let (w, h) = (3u32, 5u32);
-        for op in GeometricOp::ALL {
-            let mut img = coord_image(w, h);
-            img.apply_geometric(op);
-            // Dimensions follow the model.
-            let (_, _, mw, mh) = model_dst(op, 0, 0, w as i64, h as i64);
-            assert_eq!(
-                (img.width as i64, img.height as i64),
-                (mw, mh),
-                "{op:?}: output dimensions",
-            );
-            // Every source pixel landed where the model says.
-            for y in 0..h {
-                for x in 0..w {
-                    let (dx, dy, _, _) = model_dst(op, x as i64, y as i64, w as i64, h as i64);
-                    let got = pixel_at(&img, dx as u32, dy as u32);
-                    assert_eq!(
-                        [got[0] as u32, got[1] as u32],
-                        [x, y],
-                        "{op:?}: source ({x},{y}) expected at ({dx},{dy})",
-                    );
-                    assert_eq!(got[2], 0.5, "{op:?}: B marker disturbed");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn apply_geometric_inverse_restores_buffer_bit_for_bit() {
-        let original = coord_image(4, 7);
-        for op in GeometricOp::ALL {
-            let mut img = original.clone();
-            img.apply_geometric(op);
-            img.apply_geometric(op.inverse());
-            assert_eq!(img.width, original.width, "{op:?}: width restored");
-            assert_eq!(img.height, original.height, "{op:?}: height restored");
-            assert_eq!(img.pixels(), original.pixels(), "{op:?}: pixels restored");
-        }
-    }
-
-    #[test]
-    fn apply_geometric_composition_equals_single_then_op() {
-        // Applying `a` then `b` must equal applying `a.then(b)` once — the
-        // group law realised on the actual pixel buffer.
-        let original = coord_image(3, 5);
-        for a in GeometricOp::ALL {
-            for b in GeometricOp::ALL {
-                let mut seq = original.clone();
-                seq.apply_geometric(a);
-                seq.apply_geometric(b);
-
-                let mut one = original.clone();
-                one.apply_geometric(a.then(b));
-
-                assert_eq!(
-                    (seq.width, seq.height),
-                    (one.width, one.height),
-                    "{a:?}.then({b:?}): dims",
-                );
-                assert_eq!(seq.pixels(), one.pixels(), "{a:?}.then({b:?}): pixels");
-            }
-        }
-    }
-
-    #[test]
-    fn to_orientation_then_normalize_from_is_identity() {
-        let original = coord_image(5, 3);
-        for o in [
-            Orientation::Standard,
-            Orientation::FlipX,
-            Orientation::Rotate180,
-            Orientation::FlipY,
-            Orientation::Rotate90Cw,
-            Orientation::Rotate90CwFlipY,
-            Orientation::Rotate90Ccw,
-            Orientation::Rotate90CcwFlipY,
-        ] {
-            let mut img = original.clone();
-            img.to_orientation(o);
-            img.normalize_from(o);
-            assert_eq!(img.width, original.width, "{o:?}");
-            assert_eq!(img.height, original.height, "{o:?}");
-            assert_eq!(img.pixels(), original.pixels(), "{o:?}: round-trip");
-        }
-    }
-
-    #[test]
-    fn reorient_equals_normalize_then_to_orientation() {
-        // reorient(from, to) must equal: normalize_from(from) then
-        // to_orientation(to) — done across the full 8×8 orientation matrix.
-        let all = [
-            Orientation::Standard,
-            Orientation::FlipX,
-            Orientation::Rotate180,
-            Orientation::FlipY,
-            Orientation::Rotate90Cw,
-            Orientation::Rotate90CwFlipY,
-            Orientation::Rotate90Ccw,
-            Orientation::Rotate90CcwFlipY,
-        ];
-        let original = coord_image(4, 6);
-        for from in all {
-            for to in all {
-                let mut a = original.clone();
-                a.reorient(from, to);
-
-                let mut b = original.clone();
-                b.normalize_from(from);
-                b.to_orientation(to);
-
-                assert_eq!((a.width, a.height), (b.width, b.height), "{from:?}->{to:?}");
-                assert_eq!(a.pixels(), b.pixels(), "{from:?}->{to:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn reorient_same_orientation_is_identity() {
-        let all = [
-            Orientation::Standard,
-            Orientation::FlipX,
-            Orientation::Rotate180,
-            Orientation::FlipY,
-            Orientation::Rotate90Cw,
-            Orientation::Rotate90CwFlipY,
-            Orientation::Rotate90Ccw,
-            Orientation::Rotate90CcwFlipY,
-        ];
-        let original = coord_image(3, 7);
-        for o in all {
-            let mut img = original.clone();
-            img.reorient(o, o);
-            assert_eq!(img.pixels(), original.pixels(), "{o:?}: reorient(o,o)");
-            assert_eq!((img.width, img.height), (original.width, original.height));
-        }
-    }
-
-    #[test]
-    fn apply_geometric_on_zero_dimension_swaps_extents_only() {
-        // A degenerate 0×4 picture: a dimension-swapping op must still
-        // report swapped extents, and nothing panics.
-        // The constructors reject zero dimensions, so build the
-        // degenerate shape directly (in-crate) to cover the guard.
-        let mut img = degenerate(0, 4);
-        img.apply_geometric(GeometricOp::Rotate90Cw);
-        assert_eq!((img.width, img.height), (4, 0));
-        assert!(img.pixels().is_empty());
-        // Aspect-preserving op leaves the (still empty) shape alone.
-        img.apply_geometric(GeometricOp::FlipVertical);
-        assert_eq!((img.width, img.height), (4, 0));
-    }
-
-    #[test]
-    fn rotate_90_cw_is_visually_a_quarter_turn() {
-        // Concrete 2×1 sanity check independent of the model helper: a row
-        // [A, B] rotated 90° CW becomes a column with A on top, B below.
-        let mut img = HdrImage::from_f32(2, 1, vec![1.0, 0.0, 0.0, 2.0, 0.0, 0.0]).unwrap();
-        img.apply_geometric(GeometricOp::Rotate90Cw);
-        assert_eq!((img.width, img.height), (1, 2));
-        assert_eq!(pixel_at(&img, 0, 0)[0], 1.0, "A on top");
-        assert_eq!(pixel_at(&img, 0, 1)[0], 2.0, "B below");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // The image-crate API contract shape (IMAGE_CRATE_API)
 // ---------------------------------------------------------------------------
@@ -3492,5 +2100,1397 @@ impl HdrImage {
             .inverse()
             .then(to.display_transform());
         self.apply_geometric(op);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A zero-area picture the public constructors refuse; the field
+    /// literal is only reachable in-crate.
+    fn degenerate(width: u32, height: u32) -> HdrImage {
+        HdrImage {
+            width,
+            height,
+            format: PixelFormat::RgbF32Le,
+            planes: vec![Plane::new(width as usize * 12, Vec::new())],
+            color: ColorInfo::hdr_default(),
+            metadata: Metadata::default(),
+            header: HdrHeader::default(),
+        }
+    }
+
+    #[test]
+    fn zero_dimensions_are_rejected_by_constructors() {
+        assert!(matches!(
+            HdrImage::from_f32(0, 4, Vec::new()),
+            Err(HdrError::InvalidData(_))
+        ));
+        assert!(matches!(
+            HdrImage::from_f32(8, 0, Vec::new()),
+            Err(HdrError::InvalidData(_))
+        ));
+    }
+
+    #[test]
+    fn to_rgbe_quads_matches_per_pixel_encoder() {
+        // The quad stream must be bit-identical to running rgb_to_rgbe on
+        // each pixel in top-down order — the same quads the encoder writes.
+        use crate::rgbe::rgb_to_rgbe;
+        let pixels = vec![1.0_f32, 0.5, 0.25, 4.0, 2.0, 1.0, 0.0, 0.0, 0.0];
+        let img = HdrImage::from_f32(3, 1, pixels.clone()).unwrap();
+        let quads = img.to_rgbe_quads();
+        assert_eq!(quads.len(), 3);
+        for (i, px) in pixels.as_chunks::<3>().0.iter().enumerate() {
+            assert_eq!(quads[i], rgb_to_rgbe([px[0], px[1], px[2]]), "pixel {i}");
+        }
+        // Spec §3 worked example: (1.0, 0.5, 0.25) -> (128, 64, 32, 129).
+        assert_eq!(quads[0], [128, 64, 32, 129]);
+        // Black pixel -> all-zero sentinel.
+        assert_eq!(quads[2], [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn from_rgbe_quads_decodes_each_quad() {
+        // Building from quads must decode each with rgbe_to_rgb into the
+        // float buffer, top-down.
+        use crate::rgbe::rgbe_to_rgb;
+        let quads = [[128, 64, 32, 129], [200, 100, 50, 130], [0, 0, 0, 0]];
+        let img = HdrImage::from_rgbe_quads(3, 1, &quads, HdrHeader::default()).unwrap();
+        assert_eq!(img.width, 3);
+        assert_eq!(img.height, 1);
+        assert_eq!(img.pixels().len(), 9);
+        for (i, &q) in quads.iter().enumerate() {
+            let rgb = rgbe_to_rgb(q);
+            assert_eq!(&img.pixels()[i * 3..i * 3 + 3], &rgb[..], "pixel {i}");
+        }
+        // The worked-example quad decodes to (1.0, 0.5, 0.25).
+        assert_eq!(&img.pixels()[0..3], &[1.0, 0.5, 0.25]);
+    }
+
+    #[test]
+    fn rgbe_quads_round_trip_bit_exactly_for_normalised_quads() {
+        // The core bit-exact contract: a picture built from normalised
+        // RGBE quads (dominant mantissa >= 128, magnitude above the 1e-32
+        // black floor) re-encodes to *exactly* the same quads. Walk a
+        // representative spread of exponents and mantissa shapes. The
+        // smallest exponent byte sampled is 64: byte 1 (unbiased -127)
+        // decodes to ~2^-128, below the 1e-32 floor rgb_to_rgbe flushes
+        // to black, so it is intentionally *not* a member of the
+        // bit-exact subset (the floor boundary is pinned by a dedicated
+        // test below).
+        let mut quads = Vec::new();
+        for e in [64u8, 128, 129, 200, 255] {
+            for &dom in &[128u8, 200, 255] {
+                quads.push([dom, dom / 2, dom / 4, e]);
+                quads.push([dom / 4, dom, dom / 2, e]);
+                quads.push([dom / 2, dom / 4, dom, e]);
+            }
+        }
+        // Include the black sentinel — it round-trips to itself too.
+        quads.push([0, 0, 0, 0]);
+        let n = quads.len() as u32;
+        let img = HdrImage::from_rgbe_quads(n, 1, &quads, HdrHeader::default()).unwrap();
+        let back = img.to_rgbe_quads();
+        assert_eq!(back, quads, "normalised-quad round-trip drifted");
+    }
+
+    #[test]
+    fn rgbe_quads_below_black_floor_flush_to_sentinel() {
+        // A normalised-mantissa quad whose *decoded* magnitude sits below
+        // the 1e-32 floor rgb_to_rgbe enforces does NOT round-trip to
+        // itself — it collapses to the all-zero sentinel. Exponent byte 1
+        // (unbiased -127) with the maximal mantissa 255 decodes to
+        // ~255/256 * 2^-127 ≈ 1.5e-38, comfortably below 1e-32, so the
+        // re-encode flushes it to black. This pins the lower boundary of
+        // the bit-exact subset.
+        let quads = [[255u8, 255, 255, 1]];
+        let img = HdrImage::from_rgbe_quads(1, 1, &quads, HdrHeader::default()).unwrap();
+        let back = img.to_rgbe_quads();
+        assert_eq!(
+            back[0],
+            [0, 0, 0, 0],
+            "sub-floor quad should flush to sentinel"
+        );
+    }
+
+    #[test]
+    fn from_rgbe_quads_preserves_supplied_header() {
+        let header = HdrHeader {
+            format: crate::HdrFormat::Xyze,
+            exposure: Some(2.5),
+            ..HdrHeader::default()
+        };
+        let quads = [[128, 64, 32, 129]];
+        let img = HdrImage::from_rgbe_quads(1, 1, &quads, header.clone()).unwrap();
+        assert_eq!(img.header.format, crate::HdrFormat::Xyze);
+        assert_eq!(img.header.exposure, Some(2.5));
+    }
+
+    #[test]
+    fn apply_exposure_scales_pixels_and_clears_header() {
+        let mut img = HdrImage::from_f32(1, 2, vec![1.0, 0.5, 0.25, 2.0, 1.0, 0.5]).unwrap();
+        img.header.exposure = Some(0.5);
+        img.apply_exposure();
+        assert!(img.header.exposure.is_none(), "exposure slot not cleared");
+        assert!((img.pixels()[0] - 0.5).abs() < 1e-6);
+        assert!((img.pixels()[5] - 0.25).abs() < 1e-6);
+        // Second call must be a no-op (slot is None).
+        img.apply_exposure();
+        assert!((img.pixels()[0] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn apply_exposure_with_none_does_nothing() {
+        let mut img = HdrImage::from_f32(1, 1, vec![1.0, 0.5, 0.25]).unwrap();
+        assert!(img.header.exposure.is_none());
+        img.apply_exposure();
+        assert!((img.pixels()[0] - 1.0).abs() < 1e-6);
+        assert!((img.pixels()[1] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn apply_exposure_unit_factor_is_a_no_op() {
+        // EXPOSURE=1.0 should not perturb the float pixels and still
+        // clears the header slot.
+        let mut img = HdrImage::from_f32(1, 1, vec![0.5, 0.25, 0.125]).unwrap();
+        img.header.exposure = Some(1.0);
+        img.apply_exposure();
+        assert!(img.header.exposure.is_none());
+        assert!((img.pixels()[0] - 0.5).abs() < 1e-6);
+        assert!((img.pixels()[1] - 0.25).abs() < 1e-6);
+        assert!((img.pixels()[2] - 0.125).abs() < 1e-6);
+    }
+
+    #[test]
+    fn adjust_exposure_factor_scales_pixels_and_records_multiplier() {
+        // No prior record: the slot seeds from the spec default 1.0 and
+        // becomes Some(factor); pixels are multiplied by the factor.
+        let mut img = HdrImage::from_f32(1, 1, vec![1.0, 0.5, 0.25]).unwrap();
+        assert!(img.adjust_exposure_factor(4.0));
+        assert_eq!(img.header.exposure, Some(4.0));
+        assert!((img.pixels()[0] - 4.0).abs() < 1e-6);
+        assert!((img.pixels()[1] - 2.0).abs() < 1e-6);
+        assert!((img.pixels()[2] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn adjust_exposure_factor_stacks_with_existing_record() {
+        // EXPOSURE is cumulative per spec §1: an existing record folds
+        // multiplicatively with the new factor.
+        let mut img = HdrImage::from_f32(1, 1, vec![1.0, 1.0, 1.0]).unwrap();
+        img.header.exposure = Some(3.0);
+        assert!(img.adjust_exposure_factor(2.0));
+        assert_eq!(img.header.exposure, Some(6.0));
+        assert!((img.pixels()[0] - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn adjust_exposure_preserves_scene_referred_radiance() {
+        // The whole point of recording the multiplier: the recovered
+        // scene radiance is invariant across the adjustment.
+        let mut img = HdrImage::from_f32(1, 1, vec![0.5, 0.25, 0.125]).unwrap();
+        img.header.exposure = Some(2.0);
+        let before = img.scene_referred_radiance_buffer();
+        assert!(img.adjust_exposure_stops(3));
+        let after = img.scene_referred_radiance_buffer();
+        for (b, a) in before.iter().zip(after.iter()) {
+            assert!((b - a).abs() < 1e-6, "{b} vs {a}");
+        }
+        // And recover_original_radiance lands on the same values.
+        img.recover_original_radiance();
+        for (b, a) in before.iter().zip(img.pixels().iter()) {
+            assert!((b - a).abs() < 1e-6, "{b} vs {a}");
+        }
+    }
+
+    #[test]
+    fn adjust_exposure_stops_round_trip_is_bit_exact() {
+        // 2^n multiplication only moves the f32 exponent field, so
+        // +n then -n restores every sample bit-for-bit.
+        let original = vec![0.3_f32, 1.7, 0.001, 250.0, 5e-20, 3e18];
+        let mut img = HdrImage::from_f32(2, 1, original.clone()).unwrap();
+        assert!(img.adjust_exposure_stops(5));
+        assert!(img.adjust_exposure_stops(-5));
+        for (o, p) in original.iter().zip(img.pixels().iter()) {
+            assert_eq!(o.to_bits(), p.to_bits(), "{o} vs {p}");
+        }
+        // The two stop records fold to exactly 1.0 (2^5 * 2^-5).
+        assert_eq!(img.header.exposure, Some(1.0));
+    }
+
+    #[test]
+    fn adjust_exposure_rejects_degenerate_factors() {
+        let original = vec![1.0_f32, 0.5, 0.25];
+        let mut img = HdrImage::from_f32(1, 1, original.clone()).unwrap();
+        for bad in [0.0_f32, -2.0, f32::NAN, f32::INFINITY] {
+            assert!(!img.adjust_exposure_factor(bad), "{bad} must be rejected");
+        }
+        // 2^stops overflows / underflows f32 beyond ~±126 stops.
+        assert!(!img.adjust_exposure_stops(1000));
+        assert!(!img.adjust_exposure_stops(-1000));
+        assert_eq!(img.pixels(), original);
+        assert!(img.header.exposure.is_none());
+    }
+
+    #[test]
+    fn adjust_exposure_unit_factor_and_zero_stops_are_no_ops() {
+        // factor 1.0 / stops 0 succeed but do not materialise an
+        // explicit EXPOSURE=1 record or touch the pixels.
+        let original = vec![1.0_f32, 0.5, 0.25];
+        let mut img = HdrImage::from_f32(1, 1, original.clone()).unwrap();
+        assert!(img.adjust_exposure_factor(1.0));
+        assert!(img.adjust_exposure_stops(0));
+        assert_eq!(img.pixels(), original);
+        assert!(img.header.exposure.is_none());
+        // With an existing record the slot is equally untouched.
+        img.header.exposure = Some(3.0);
+        assert!(img.adjust_exposure_stops(0));
+        assert_eq!(img.header.exposure, Some(3.0));
+    }
+
+    #[test]
+    fn apply_colorcorr_scales_each_channel_independently() {
+        let mut img = HdrImage::from_f32(2, 1, vec![1.0, 1.0, 1.0, 0.5, 0.25, 0.10]).unwrap();
+        img.header.colorcorr = Some([2.0, 4.0, 8.0]);
+        img.apply_colorcorr();
+        assert!(img.header.colorcorr.is_none(), "colorcorr slot not cleared");
+        // Pixel 0
+        assert!((img.pixels()[0] - 2.0).abs() < 1e-6);
+        assert!((img.pixels()[1] - 4.0).abs() < 1e-6);
+        assert!((img.pixels()[2] - 8.0).abs() < 1e-6);
+        // Pixel 1
+        assert!((img.pixels()[3] - 1.0).abs() < 1e-6);
+        assert!((img.pixels()[4] - 1.0).abs() < 1e-6);
+        assert!((img.pixels()[5] - 0.80).abs() < 1e-6);
+    }
+
+    #[test]
+    fn luminance_buffer_rgbe_matches_per_pixel_formula() {
+        // Three pixels at known radiance values; the buffer should be
+        // 179 * (0.265*R + 0.670*G + 0.065*B) for each.
+        let pixels = vec![1.0, 1.0, 1.0, 0.5, 0.25, 0.10, 0.0, 1.0, 0.0];
+        let img = HdrImage::from_f32(3, 1, pixels).unwrap();
+        let lum = img.luminance_buffer();
+        assert_eq!(lum.len(), 3);
+        // Pixel 0: 179 * 1.0 = 179.
+        assert!((lum[0] - 179.0).abs() < 1e-3);
+        // Pixel 1: 179 * (0.265*0.5 + 0.670*0.25 + 0.065*0.10)
+        let p1 = 179.0 * (0.265 * 0.5 + 0.670 * 0.25 + 0.065 * 0.10);
+        assert!((lum[1] - p1).abs() < 1e-2);
+        // Pixel 2: pure green, 179 * 0.670 = 119.93.
+        assert!((lum[2] - 179.0 * 0.670).abs() < 1e-2);
+    }
+
+    #[test]
+    fn luminance_buffer_xyze_skips_per_primary_projection() {
+        use crate::HdrFormat;
+        let pixels = vec![0.1, 0.5, 0.2, 0.3, 1.0, 0.4];
+        let mut img = HdrImage::from_f32(2, 1, pixels).unwrap();
+        img.header.format = HdrFormat::Xyze;
+        let lum = img.luminance_buffer();
+        // XYZE: luminance is the stored Y verbatim — per the staged
+        // spec's §"Physical interpretation" the Y primary is already
+        // lumens/sr/m², so no 179× efficacy factor is applied.
+        assert!((lum[0] - 0.5).abs() < 1e-6);
+        assert!((lum[1] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn scene_referred_luminance_equals_file_luminance_without_records() {
+        // No EXPOSURE / COLORCORR: scene-referred recovery is the
+        // identity, so the physical-luminance buffer must agree with the
+        // file-referred `luminance_buffer` exactly.
+        let pixels = vec![1.0, 0.5, 0.25, 0.1, 0.8, 0.3];
+        let img = HdrImage::from_f32(2, 1, pixels).unwrap();
+        assert!(img.header.exposure.is_none());
+        assert!(img.header.colorcorr.is_none());
+        let file = img.luminance_buffer();
+        let scene = img.scene_referred_luminance_buffer();
+        assert_eq!(file.len(), scene.len());
+        for (f, s) in file.iter().zip(scene.iter()) {
+            assert!((f - s).abs() < 1e-3, "{f} vs {s}");
+        }
+    }
+
+    #[test]
+    fn scene_referred_luminance_divides_out_exposure() {
+        // EXPOSURE=4 was baked in; stored pixel = radiance * 4. The
+        // physical luminance must be computed on radiance = stored / 4,
+        // i.e. exactly 1/4 of the file-referred luminance.
+        let pixels = vec![1.0, 1.0, 1.0];
+        let mut img = HdrImage::from_f32(1, 1, pixels).unwrap();
+        img.header.exposure = Some(4.0);
+        let scene = img.scene_referred_luminance_buffer();
+        // recovered = (0.25,0.25,0.25) ⇒ 179 * 0.25 = 44.75.
+        assert!((scene[0] - 179.0 * 0.25).abs() < 1e-2, "{}", scene[0]);
+        // Non-mutating: the header slot and pixels are untouched.
+        assert_eq!(img.header.exposure, Some(4.0));
+        assert!((img.pixels()[0] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn scene_referred_luminance_divides_out_colorcorr_per_channel() {
+        // COLORCORR=(2,4,5) was baked in; recover by the per-channel
+        // reciprocal before the 179*(0.265R+0.670G+0.065B) projection.
+        let pixels = vec![2.0, 4.0, 5.0];
+        let mut img = HdrImage::from_f32(1, 1, pixels).unwrap();
+        img.header.colorcorr = Some([2.0, 4.0, 5.0]);
+        let scene = img.scene_referred_luminance_buffer();
+        // recovered = (1,1,1) ⇒ 179 * (0.265+0.670+0.065) = 179.
+        assert!((scene[0] - 179.0).abs() < 1e-2, "{}", scene[0]);
+        assert_eq!(img.header.colorcorr, Some([2.0, 4.0, 5.0]));
+    }
+
+    #[test]
+    fn scene_referred_luminance_composes_exposure_and_colorcorr() {
+        // Both records present: divide by the EXPOSURE product *and* the
+        // per-channel COLORCORR triple before projecting.
+        let pixels = vec![6.0, 12.0, 15.0]; // = radiance(1,1,1) * 3 * (2,4,5)
+        let mut img = HdrImage::from_f32(1, 1, pixels).unwrap();
+        img.header.exposure = Some(3.0);
+        img.header.colorcorr = Some([2.0, 4.0, 5.0]);
+        let scene = img.scene_referred_luminance_buffer();
+        assert!((scene[0] - 179.0).abs() < 1e-2, "{}", scene[0]);
+    }
+
+    #[test]
+    fn scene_referred_luminance_xyze_uses_y_after_recovery() {
+        use crate::HdrFormat;
+        // XYZE: luminance is the recovered Y verbatim (no 179× — the
+        // stored Y is already photometric per the staged spec). COLORCORR
+        // applies to the three stored channels (X,Y,Z) in order, matching
+        // `recover_original_colorcorr`.
+        let pixels = vec![0.2, 2.0, 0.6]; // Y stored = 2.0
+        let mut img = HdrImage::from_f32(1, 1, pixels).unwrap();
+        img.header.format = HdrFormat::Xyze;
+        img.header.exposure = Some(2.0);
+        img.header.colorcorr = Some([1.0, 4.0, 1.0]);
+        let scene = img.scene_referred_luminance_buffer();
+        // recovered Y = 2.0 / 2.0 / 4.0 = 0.25.
+        assert!((scene[0] - 0.25).abs() < 1e-6, "{}", scene[0]);
+    }
+
+    #[test]
+    fn scene_referred_luminance_treats_degenerate_records_as_identity() {
+        // A zero / non-finite cumulative factor must not poison the
+        // buffer with NaN / ∞ — it is treated as "no recovery applied",
+        // matching recover_original_radiance / recover_original_colorcorr.
+        let pixels = vec![1.0, 1.0, 1.0];
+        let mut img = HdrImage::from_f32(1, 1, pixels).unwrap();
+        img.header.exposure = Some(0.0);
+        img.header.colorcorr = Some([f32::NAN, 1.0, 1.0]);
+        let scene = img.scene_referred_luminance_buffer();
+        assert!(scene[0].is_finite(), "{}", scene[0]);
+        // Identity recovery ⇒ same as the file-referred luminance.
+        assert!((scene[0] - 179.0).abs() < 1e-2, "{}", scene[0]);
+    }
+
+    #[test]
+    fn scene_referred_radiance_equals_pixels_without_records() {
+        // No EXPOSURE / COLORCORR: recovery is the identity, so the
+        // recovered RGB buffer equals the stored pixels exactly.
+        let pixels = vec![1.0, 0.5, 0.25, 0.1, 0.8, 0.3];
+        let img = HdrImage::from_f32(2, 1, pixels.clone()).unwrap();
+        assert!(img.header.exposure.is_none());
+        assert!(img.header.colorcorr.is_none());
+        let scene = img.scene_referred_radiance_buffer();
+        assert_eq!(scene.len(), pixels.len());
+        for (p, s) in pixels.iter().zip(scene.iter()) {
+            assert!((p - s).abs() < 1e-6, "{p} vs {s}");
+        }
+    }
+
+    #[test]
+    fn scene_referred_radiance_divides_out_exposure() {
+        // EXPOSURE=4 baked in: stored = radiance * 4. Recovered RGB must
+        // be exactly stored / 4 on every channel.
+        let pixels = vec![4.0, 2.0, 1.0];
+        let mut img = HdrImage::from_f32(1, 1, pixels).unwrap();
+        img.header.exposure = Some(4.0);
+        let scene = img.scene_referred_radiance_buffer();
+        assert!((scene[0] - 1.0).abs() < 1e-6, "{}", scene[0]);
+        assert!((scene[1] - 0.5).abs() < 1e-6, "{}", scene[1]);
+        assert!((scene[2] - 0.25).abs() < 1e-6, "{}", scene[2]);
+        // Non-mutating: header slot + pixels untouched.
+        assert_eq!(img.header.exposure, Some(4.0));
+        assert!((img.pixels()[0] - 4.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn scene_referred_radiance_divides_out_colorcorr_per_channel() {
+        // COLORCORR=(2,4,5): recover by the per-channel reciprocal.
+        let pixels = vec![2.0, 4.0, 5.0];
+        let mut img = HdrImage::from_f32(1, 1, pixels).unwrap();
+        img.header.colorcorr = Some([2.0, 4.0, 5.0]);
+        let scene = img.scene_referred_radiance_buffer();
+        assert!((scene[0] - 1.0).abs() < 1e-6, "{}", scene[0]);
+        assert!((scene[1] - 1.0).abs() < 1e-6, "{}", scene[1]);
+        assert!((scene[2] - 1.0).abs() < 1e-6, "{}", scene[2]);
+        assert_eq!(img.header.colorcorr, Some([2.0, 4.0, 5.0]));
+    }
+
+    #[test]
+    fn scene_referred_radiance_composes_exposure_and_colorcorr() {
+        // Both present: divide by the EXPOSURE product *and* the
+        // per-channel COLORCORR triple. stored = (1,1,1) * 3 * (2,4,5).
+        let pixels = vec![6.0, 12.0, 15.0];
+        let mut img = HdrImage::from_f32(1, 1, pixels).unwrap();
+        img.header.exposure = Some(3.0);
+        img.header.colorcorr = Some([2.0, 4.0, 5.0]);
+        let scene = img.scene_referred_radiance_buffer();
+        for c in &scene {
+            assert!((c - 1.0).abs() < 1e-6, "{c}");
+        }
+    }
+
+    #[test]
+    fn scene_referred_radiance_luminance_matches_luminance_buffer() {
+        // The luminance of the recovered RGB buffer (computed here via the
+        // public luminance helper) must equal `scene_referred_luminance_buffer`
+        // exactly — the two scene-referred views are derived from the same
+        // recovery factors.
+        let pixels = vec![6.0, 12.0, 15.0, 1.0, 2.0, 4.0];
+        let mut img = HdrImage::from_f32(2, 1, pixels).unwrap();
+        img.header.exposure = Some(3.0);
+        img.header.colorcorr = Some([2.0, 4.0, 5.0]);
+        let rgb = img.scene_referred_radiance_buffer();
+        let lum = img.scene_referred_luminance_buffer();
+        for (i, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
+            let l =
+                crate::xyz::luminance_lm_per_sr_per_m2([px[0], px[1], px[2]], img.header.format);
+            assert!((l - lum[i]).abs() < 1e-2, "pixel {i}: {l} vs {}", lum[i]);
+        }
+    }
+
+    #[test]
+    fn scene_referred_radiance_treats_degenerate_records_as_identity() {
+        // Zero / non-finite factors must not poison the buffer.
+        let pixels = vec![1.0, 1.0, 1.0];
+        let mut img = HdrImage::from_f32(1, 1, pixels).unwrap();
+        img.header.exposure = Some(0.0);
+        img.header.colorcorr = Some([f32::NAN, 1.0, 1.0]);
+        let scene = img.scene_referred_radiance_buffer();
+        for c in &scene {
+            assert!(c.is_finite(), "{c}");
+            assert!((c - 1.0).abs() < 1e-6, "{c}");
+        }
+    }
+
+    #[test]
+    fn effective_pixaspect_defaults_to_one_when_absent() {
+        // No PIXASPECT record → reference-manual default of 1.0.
+        let img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
+        assert!(img.header.pixaspect.is_none());
+        assert!((img.effective_pixaspect() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn effective_pixaspect_returns_header_value_when_set() {
+        let mut img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
+        img.header.pixaspect = Some(0.5);
+        assert!((img.effective_pixaspect() - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn square_pixel_dimensions_identity_for_square_pixels() {
+        // No PIXASPECT record → square pixels → the displayed shape is
+        // exactly the sample-grid dimensions.
+        let img = HdrImage::from_f32(64, 48, vec![0.0; 64 * 48 * 3]).unwrap();
+        let (w, h) = img.square_pixel_dimensions();
+        assert!((w - 64.0).abs() < 1e-4);
+        assert!((h - 48.0).abs() < 1e-4);
+        // Naive sample-grid ratio and display ratio coincide for square
+        // pixels.
+        assert!((img.display_aspect_ratio() - 64.0 / 48.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn square_pixel_dimensions_stretches_height_by_pixaspect() {
+        // Spec §1: PIXASPECT = pixel height / pixel width. A factor of 2
+        // means each pixel is twice as tall as wide, so the displayed
+        // picture is twice as tall as the sample grid: width unchanged,
+        // height doubled.
+        let mut img = HdrImage::from_f32(100, 50, vec![0.0; 100 * 50 * 3]).unwrap();
+        img.header.pixaspect = Some(2.0);
+        let (w, h) = img.square_pixel_dimensions();
+        assert!((w - 100.0).abs() < 1e-4, "{w}");
+        assert!((h - 100.0).abs() < 1e-4, "{h}");
+    }
+
+    #[test]
+    fn square_pixel_dimensions_compresses_height_for_subunit_pixaspect() {
+        // PIXASPECT < 1 → pixels wider than tall → displayed height is a
+        // fraction of the sample-grid height.
+        let mut img = HdrImage::from_f32(80, 80, vec![0.0; 80 * 80 * 3]).unwrap();
+        img.header.pixaspect = Some(0.5);
+        let (w, h) = img.square_pixel_dimensions();
+        assert!((w - 80.0).abs() < 1e-4, "{w}");
+        assert!((h - 40.0).abs() < 1e-4, "{h}");
+    }
+
+    #[test]
+    fn display_aspect_ratio_differs_from_sample_grid_for_nonsquare_pixels() {
+        // Spec §1 warns PIXASPECT is "Not the image aspect ratio". A
+        // square 512×512 sample grid stored with PIXASPECT=2 should be
+        // shown at a 1:2 (wide:tall) display ratio = 0.5, even though the
+        // naive grid ratio is 1.0.
+        let mut img = HdrImage::from_f32(512, 512, vec![0.0; 512 * 512 * 3]).unwrap();
+        img.header.pixaspect = Some(2.0);
+        assert!((img.display_aspect_ratio() - 0.5).abs() < 1e-5);
+        // The sample grid itself stays square.
+        assert_eq!((img.width, img.height), (512, 512));
+    }
+
+    #[test]
+    fn square_pixel_dimensions_folds_cumulative_pixaspect_product() {
+        // The decoder folds multiple PIXASPECT= records into the running
+        // product in header.pixaspect, so the helper sees the combined
+        // factor (here 0.5 * 4.0 = 2.0).
+        let mut img = HdrImage::from_f32(10, 30, vec![0.0; 10 * 30 * 3]).unwrap();
+        img.header.pixaspect = Some(0.5 * 4.0);
+        let (w, h) = img.square_pixel_dimensions();
+        assert!((w - 10.0).abs() < 1e-4, "{w}");
+        assert!((h - 60.0).abs() < 1e-4, "{h}");
+    }
+
+    #[test]
+    fn square_pixel_dimensions_degenerate_pixaspect_is_identity() {
+        // A 0.0 or non-finite cumulative factor is treated as the 1.0
+        // identity (the permissive handling the recover_* helpers use), so
+        // a malformed PIXASPECT can never produce a 0 / non-finite display
+        // size.
+        for bad in [0.0_f32, f32::NAN, f32::INFINITY, -1.0] {
+            let mut img = HdrImage::from_f32(20, 10, vec![0.0; 20 * 10 * 3]).unwrap();
+            img.header.pixaspect = Some(bad);
+            let (w, h) = img.square_pixel_dimensions();
+            assert!(w.is_finite() && h.is_finite(), "bad={bad}");
+            assert!((w - 20.0).abs() < 1e-4, "bad={bad} w={w}");
+            assert!((h - 10.0).abs() < 1e-4, "bad={bad} h={h}");
+            assert!(img.display_aspect_ratio().is_finite());
+        }
+    }
+
+    #[test]
+    fn display_aspect_ratio_zero_height_returns_one() {
+        // Degenerate zero-height picture: no sensible ratio exists, so the
+        // helper returns 1.0 rather than a non-finite value.
+        let img = degenerate(8, 0);
+        assert_eq!(img.display_aspect_ratio(), 1.0);
+        let (w, h) = img.square_pixel_dimensions();
+        assert!((w - 8.0).abs() < 1e-4);
+        assert_eq!(h, 0.0);
+    }
+
+    #[test]
+    fn apply_colorcorr_unit_vector_is_a_no_op() {
+        let mut img = HdrImage::from_f32(1, 1, vec![0.7, 0.5, 0.3]).unwrap();
+        img.header.colorcorr = Some([1.0, 1.0, 1.0]);
+        img.apply_colorcorr();
+        assert!(img.header.colorcorr.is_none());
+        assert!((img.pixels()[0] - 0.7).abs() < 1e-6);
+        assert!((img.pixels()[1] - 0.5).abs() < 1e-6);
+        assert!((img.pixels()[2] - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn effective_primaries_defaults_to_radiance_when_absent() {
+        // No PRIMARIES record → reference-manual default: Greg Ward's
+        // original Radiance primaries with an equal-energy white
+        // (`0.640 0.330 0.290 0.600 0.150 0.060 0.333 0.333`).
+        let img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
+        assert!(img.header.primaries.is_none());
+        let p = img.effective_primaries();
+        assert!((p.red.0 - 0.640).abs() < 1e-5);
+        assert!((p.red.1 - 0.330).abs() < 1e-5);
+        assert!((p.green.0 - 0.290).abs() < 1e-5);
+        assert!((p.green.1 - 0.600).abs() < 1e-5);
+        assert!((p.blue.0 - 0.150).abs() < 1e-5);
+        assert!((p.blue.1 - 0.060).abs() < 1e-5);
+        // Equal-energy white: x = y = 1/3.
+        assert!((p.white.0 - 1.0 / 3.0).abs() < 1e-5);
+        assert!((p.white.1 - 1.0 / 3.0).abs() < 1e-5);
+        // Exact match against the `Primaries::RADIANCE` constant: the
+        // helper is a substitution, not a reconstruction.
+        assert_eq!(p, Primaries::RADIANCE);
+    }
+
+    #[test]
+    fn effective_primaries_returns_header_value_when_set() {
+        // When the file declared a PRIMARIES record the helper must
+        // return that value verbatim, NOT the reference-manual default.
+        let mut img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
+        img.header.primaries = Some(Primaries::SRGB);
+        let p = img.effective_primaries();
+        assert_eq!(p, Primaries::SRGB);
+        // Pin the sRGB-specific value (D65 white at 0.3127, 0.3290)
+        // so a future swap of the constants is caught by this test.
+        assert!((p.white.0 - 0.3127).abs() < 1e-5);
+        assert!((p.white.1 - 0.3290).abs() < 1e-5);
+    }
+
+    #[test]
+    fn recover_original_radiance_divides_pixels_and_clears_header() {
+        // Per the staged spec: stored = original × EXPOSURE; recover
+        // original by dividing. With EXPOSURE=0.5 the stored 0.5 maps
+        // back to a scene-referred 1.0; the stored 0.25 maps back to
+        // 0.5. The slot is cleared after recovery.
+        let mut img = HdrImage::from_f32(1, 2, vec![0.5, 0.25, 0.125, 1.0, 0.5, 0.25]).unwrap();
+        img.header.exposure = Some(0.5);
+        img.recover_original_radiance();
+        assert!(
+            img.header.exposure.is_none(),
+            "exposure slot not cleared after recovery"
+        );
+        // Pixel 0: 0.5 / 0.5 = 1.0
+        assert!((img.pixels()[0] - 1.0).abs() < 1e-6);
+        assert!((img.pixels()[1] - 0.5).abs() < 1e-6);
+        assert!((img.pixels()[2] - 0.25).abs() < 1e-6);
+        // Pixel 1: 1.0 / 0.5 = 2.0
+        assert!((img.pixels()[3] - 2.0).abs() < 1e-6);
+        assert!((img.pixels()[4] - 1.0).abs() < 1e-6);
+        assert!((img.pixels()[5] - 0.5).abs() < 1e-6);
+        // Second call is a no-op (slot already None).
+        img.recover_original_radiance();
+        assert!((img.pixels()[0] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn recover_original_radiance_with_none_does_nothing() {
+        // Spec: "No EXPOSURE ⇒ none applied." Method is a no-op when the
+        // slot is absent.
+        let mut img = HdrImage::from_f32(1, 1, vec![1.0, 0.5, 0.25]).unwrap();
+        assert!(img.header.exposure.is_none());
+        img.recover_original_radiance();
+        assert!((img.pixels()[0] - 1.0).abs() < 1e-6);
+        assert!((img.pixels()[1] - 0.5).abs() < 1e-6);
+        assert!((img.pixels()[2] - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn recover_original_radiance_unit_factor_is_a_no_op() {
+        // EXPOSURE=1.0: division by 1.0 is the identity. Pixels stay
+        // untouched, the slot is still cleared.
+        let mut img = HdrImage::from_f32(1, 1, vec![0.5, 0.25, 0.125]).unwrap();
+        img.header.exposure = Some(1.0);
+        img.recover_original_radiance();
+        assert!(img.header.exposure.is_none());
+        assert!((img.pixels()[0] - 0.5).abs() < 1e-6);
+        assert!((img.pixels()[1] - 0.25).abs() < 1e-6);
+        assert!((img.pixels()[2] - 0.125).abs() < 1e-6);
+    }
+
+    #[test]
+    fn recover_original_radiance_zero_factor_does_not_blow_up() {
+        // A literal EXPOSURE=0 record is degenerate (division would
+        // produce non-finite values). The method clears the slot but
+        // leaves the pixels untouched rather than emitting NaN/inf.
+        let mut img = HdrImage::from_f32(1, 1, vec![0.5, 0.25, 0.125]).unwrap();
+        img.header.exposure = Some(0.0);
+        img.recover_original_radiance();
+        assert!(img.header.exposure.is_none());
+        assert!(img.pixels()[0].is_finite());
+        assert!((img.pixels()[0] - 0.5).abs() < 1e-6);
+        assert!((img.pixels()[1] - 0.25).abs() < 1e-6);
+        assert!((img.pixels()[2] - 0.125).abs() < 1e-6);
+    }
+
+    #[test]
+    fn recover_original_radiance_inverts_apply_exposure() {
+        // apply_exposure multiplies, recover_original_radiance divides.
+        // Round-trip through both should land back at the original
+        // float buffer within f32 precision.
+        let original = vec![0.7_f32, 0.5, 0.3, 0.4, 0.25, 0.15];
+        let mut img = HdrImage::from_f32(2, 1, original.clone()).unwrap();
+        img.header.exposure = Some(0.5);
+        img.apply_exposure();
+        // After apply: header None, pixels multiplied.
+        img.header.exposure = Some(0.5);
+        img.recover_original_radiance();
+        for (i, (&a, &b)) in original.iter().zip(img.pixels().iter()).enumerate() {
+            assert!((a - b).abs() < 1e-6, "pixel {i}: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn recover_original_radiance_undoes_stacked_exposures() {
+        // The decoder folds multiple EXPOSURE records into the running
+        // product, so a single division by that product undoes the
+        // whole stack — this matches the spec wording "divide file
+        // values by the product of all EXPOSURE settings". Stored
+        // values came from original × (0.5 × 0.25) = original × 0.125;
+        // dividing by 0.125 should recover original.
+        let mut img = HdrImage::from_f32(1, 1, vec![0.125, 0.0625, 0.03125]).unwrap();
+        img.header.exposure = Some(0.5 * 0.25);
+        img.recover_original_radiance();
+        assert!(img.header.exposure.is_none());
+        assert!((img.pixels()[0] - 1.0).abs() < 1e-5);
+        assert!((img.pixels()[1] - 0.5).abs() < 1e-5);
+        assert!((img.pixels()[2] - 0.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn recover_original_colorcorr_divides_per_channel_and_clears_header() {
+        // Stored channels = original × COLORCORR. With COLORCORR=2,4,8,
+        // the stored (2.0, 4.0, 8.0) maps back to (1.0, 1.0, 1.0).
+        let mut img = HdrImage::from_f32(2, 1, vec![2.0, 4.0, 8.0, 1.0, 2.0, 4.0]).unwrap();
+        img.header.colorcorr = Some([2.0, 4.0, 8.0]);
+        img.recover_original_colorcorr();
+        assert!(
+            img.header.colorcorr.is_none(),
+            "colorcorr slot not cleared after recovery"
+        );
+        // Pixel 0: (2/2, 4/4, 8/8) = (1, 1, 1)
+        assert!((img.pixels()[0] - 1.0).abs() < 1e-6);
+        assert!((img.pixels()[1] - 1.0).abs() < 1e-6);
+        assert!((img.pixels()[2] - 1.0).abs() < 1e-6);
+        // Pixel 1: (1/2, 2/4, 4/8) = (0.5, 0.5, 0.5)
+        assert!((img.pixels()[3] - 0.5).abs() < 1e-6);
+        assert!((img.pixels()[4] - 0.5).abs() < 1e-6);
+        assert!((img.pixels()[5] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn recover_original_colorcorr_with_none_does_nothing() {
+        let mut img = HdrImage::from_f32(1, 1, vec![0.7, 0.5, 0.3]).unwrap();
+        assert!(img.header.colorcorr.is_none());
+        img.recover_original_colorcorr();
+        assert!((img.pixels()[0] - 0.7).abs() < 1e-6);
+        assert!((img.pixels()[1] - 0.5).abs() < 1e-6);
+        assert!((img.pixels()[2] - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn recover_original_colorcorr_unit_vector_is_a_no_op() {
+        let mut img = HdrImage::from_f32(1, 1, vec![0.7, 0.5, 0.3]).unwrap();
+        img.header.colorcorr = Some([1.0, 1.0, 1.0]);
+        img.recover_original_colorcorr();
+        assert!(img.header.colorcorr.is_none());
+        assert!((img.pixels()[0] - 0.7).abs() < 1e-6);
+        assert!((img.pixels()[1] - 0.5).abs() < 1e-6);
+        assert!((img.pixels()[2] - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn recover_original_colorcorr_zero_component_does_not_blow_up() {
+        // Any zero component is degenerate (division produces non-finite
+        // values). Clear the slot, leave pixels untouched.
+        let mut img = HdrImage::from_f32(1, 1, vec![0.5, 0.25, 0.125]).unwrap();
+        img.header.colorcorr = Some([2.0, 0.0, 4.0]);
+        img.recover_original_colorcorr();
+        assert!(img.header.colorcorr.is_none());
+        for &v in &img.pixels() {
+            assert!(v.is_finite());
+        }
+        assert!((img.pixels()[0] - 0.5).abs() < 1e-6);
+        assert!((img.pixels()[1] - 0.25).abs() < 1e-6);
+        assert!((img.pixels()[2] - 0.125).abs() < 1e-6);
+    }
+
+    #[test]
+    fn recover_original_colorcorr_inverts_apply_colorcorr() {
+        let original = vec![0.6_f32, 0.4, 0.2];
+        let mut img = HdrImage::from_f32(1, 1, original.clone()).unwrap();
+        img.header.colorcorr = Some([2.0, 4.0, 8.0]);
+        img.apply_colorcorr();
+        // Restore the slot and recover.
+        img.header.colorcorr = Some([2.0, 4.0, 8.0]);
+        img.recover_original_colorcorr();
+        for (a, b) in original.iter().zip(img.pixels().iter()) {
+            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn recover_scene_referred_radiance_divides_both_and_clears_slots() {
+        // stored = radiance(1,1,1) * EXPOSURE(3) * COLORCORR(2,4,5).
+        let pixels = vec![6.0, 12.0, 15.0];
+        let mut img = HdrImage::from_f32(1, 1, pixels).unwrap();
+        img.header.exposure = Some(3.0);
+        img.header.colorcorr = Some([2.0, 4.0, 5.0]);
+        img.recover_scene_referred_radiance();
+        for c in &img.pixels() {
+            assert!((c - 1.0).abs() < 1e-6, "{c}");
+        }
+        assert!(img.header.exposure.is_none(), "exposure slot not cleared");
+        assert!(img.header.colorcorr.is_none(), "colorcorr slot not cleared");
+    }
+
+    #[test]
+    fn recover_scene_referred_radiance_matches_buffer_view() {
+        // The in-place mutator leaves the buffer holding the same values
+        // the non-mutating `scene_referred_radiance_buffer` returns.
+        let pixels = vec![6.0, 12.0, 15.0, 1.0, 2.0, 4.0];
+        let mut img = HdrImage::from_f32(2, 1, pixels).unwrap();
+        img.header.exposure = Some(3.0);
+        img.header.colorcorr = Some([2.0, 4.0, 5.0]);
+        let expect = img.scene_referred_radiance_buffer();
+        img.recover_scene_referred_radiance();
+        assert_eq!(img.pixels().len(), expect.len());
+        for (a, b) in img.pixels().iter().zip(expect.iter()) {
+            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn recover_scene_referred_radiance_with_no_records_is_a_noop() {
+        let pixels = vec![1.0, 0.5, 0.25];
+        let mut img = HdrImage::from_f32(1, 1, pixels.clone()).unwrap();
+        img.recover_scene_referred_radiance();
+        for (a, b) in pixels.iter().zip(img.pixels().iter()) {
+            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn recover_scene_referred_radiance_degenerate_factor_clears_without_poisoning() {
+        // A zero exposure / NaN colorcorr component is a no-op division
+        // but still clears the slot — the buffer must stay finite.
+        let pixels = vec![1.0, 1.0, 1.0];
+        let mut img = HdrImage::from_f32(1, 1, pixels).unwrap();
+        img.header.exposure = Some(0.0);
+        img.header.colorcorr = Some([f32::NAN, 1.0, 1.0]);
+        img.recover_scene_referred_radiance();
+        for c in &img.pixels() {
+            assert!(c.is_finite() && (c - 1.0).abs() < 1e-6, "{c}");
+        }
+        assert!(img.header.exposure.is_none());
+        assert!(img.header.colorcorr.is_none());
+        // Idempotent: a second call does nothing.
+        img.recover_scene_referred_radiance();
+        for c in &img.pixels() {
+            assert!((c - 1.0).abs() < 1e-6, "{c}");
+        }
+    }
+
+    #[test]
+    fn recover_scene_referred_radiance_inverts_apply_chain() {
+        // apply_exposure + apply_colorcorr fold the factors in;
+        // recover_scene_referred_radiance is their composed inverse.
+        let original = vec![0.6_f32, 0.4, 0.2];
+        let mut img = HdrImage::from_f32(1, 1, original.clone()).unwrap();
+        img.header.exposure = Some(3.0);
+        img.header.colorcorr = Some([2.0, 4.0, 8.0]);
+        img.apply_exposure();
+        img.apply_colorcorr();
+        // Restore the slots so the recover step has factors to undo.
+        img.header.exposure = Some(3.0);
+        img.header.colorcorr = Some([2.0, 4.0, 8.0]);
+        img.recover_scene_referred_radiance();
+        for (a, b) in original.iter().zip(img.pixels().iter()) {
+            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn effective_gamma_defaults_to_one_when_absent() {
+        // Staged spec: "when no GAMMA= line is present, the value is taken
+        // to be 1.0" — the linear identity.
+        let img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
+        assert!(img.header.gamma.is_none());
+        assert!((img.effective_gamma() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn effective_gamma_returns_header_value_and_does_not_perturb_slot() {
+        let mut img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
+        img.header.gamma = Some(2.2);
+        assert!((img.effective_gamma() - 2.2).abs() < 1e-6);
+        // Inspector contract: reading must not clear the slot.
+        assert_eq!(img.header.gamma, Some(2.2));
+    }
+
+    #[test]
+    fn linearize_gamma_applies_power_and_clears_slot() {
+        // stored^g per channel; g=2.0 squares each channel.
+        let mut img = HdrImage::from_f32(1, 1, vec![0.5, 0.25, 0.1]).unwrap();
+        img.header.gamma = Some(2.0);
+        img.linearize_gamma();
+        let expect = [0.25_f32, 0.0625, 0.01];
+        for (a, b) in img.pixels().iter().zip(expect.iter()) {
+            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        }
+        assert!(img.header.gamma.is_none(), "gamma slot not cleared");
+        // Idempotent: a second call is a no-op.
+        img.linearize_gamma();
+        for (a, b) in img.pixels().clone().iter().zip(expect.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn linearize_gamma_identity_and_degenerate_are_noop_but_clear() {
+        // g == 1.0 and any degenerate exponent leave the pixels untouched;
+        // the slot is still cleared (matching the recover_* contract) and a
+        // negative channel is passed through verbatim rather than NaN'd.
+        for g in [1.0_f32, 0.0, -2.0, f32::NAN, f32::INFINITY] {
+            let pixels = vec![0.5_f32, -0.25, 0.0];
+            let mut img = HdrImage::from_f32(1, 1, pixels.clone()).unwrap();
+            img.header.gamma = Some(g);
+            img.linearize_gamma();
+            for (a, b) in img.pixels().iter().zip(pixels.iter()) {
+                assert!((a - b).abs() < 1e-6, "g={g}: {a} vs {b}");
+            }
+            assert!(img.header.gamma.is_none(), "g={g}: slot not cleared");
+        }
+    }
+
+    #[test]
+    fn linear_radiance_buffer_matches_mutator_and_preserves_slot() {
+        let pixels = vec![0.5_f32, 0.25, 0.1, 0.8, 0.4, 0.2];
+        let mut img = HdrImage::from_f32(2, 1, pixels).unwrap();
+        img.header.gamma = Some(2.4);
+        let buf = img.linear_radiance_buffer();
+        // Non-mutating: slot and pixels untouched.
+        assert_eq!(img.header.gamma, Some(2.4));
+        let mut mutated = img.clone();
+        mutated.linearize_gamma();
+        assert_eq!(buf.len(), mutated.pixels().len());
+        for (a, b) in buf.iter().zip(mutated.pixels().iter()) {
+            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn linear_radiance_buffer_absent_gamma_equals_pixels() {
+        let img = HdrImage::from_f32(1, 1, vec![0.6, 0.4, 0.2]).unwrap();
+        assert_eq!(img.linear_radiance_buffer(), img.pixels());
+    }
+
+    #[test]
+    fn recover_linear_scene_referred_radiance_linearises_then_divides() {
+        // stored = (radiance^(1/g)) * EXPOSURE * COLORCORR. With radiance
+        // (1,1,1), g=2 ⇒ radiance^(1/2)=1, so stored = EXPOSURE*COLORCORR.
+        // Recovery must return (1,1,1) and clear all three slots.
+        let mut img = HdrImage::from_f32(1, 1, vec![6.0, 12.0, 15.0]).unwrap();
+        img.header.gamma = Some(2.0);
+        img.header.exposure = Some(3.0);
+        img.header.colorcorr = Some([2.0, 4.0, 5.0]);
+        // Pre-image: linearise (square) then divide. 6^2=36 /(3*2)=6...
+        // Use a cleaner construction: pick stored so stored^2 / (E*CC)=1.
+        // stored = sqrt(E*CC): sqrt(6)=2.449.., sqrt(12)=3.464.., sqrt(15)=3.873..
+        img.replace_pixels(1, 1, vec![6.0_f32.sqrt(), 12.0_f32.sqrt(), 15.0_f32.sqrt()]);
+        img.recover_linear_scene_referred_radiance();
+        for c in &img.pixels() {
+            assert!((c - 1.0).abs() < 1e-5, "{c}");
+        }
+        assert!(img.header.gamma.is_none());
+        assert!(img.header.exposure.is_none());
+        assert!(img.header.colorcorr.is_none());
+    }
+
+    #[test]
+    fn recover_linear_scene_referred_radiance_matches_buffer_view() {
+        let pixels = vec![0.7_f32, 0.5, 0.3, 0.9, 0.6, 0.2];
+        let mut img = HdrImage::from_f32(2, 1, pixels).unwrap();
+        img.header.gamma = Some(2.2);
+        img.header.exposure = Some(1.5);
+        img.header.colorcorr = Some([1.1, 0.9, 1.05]);
+        let expect = img.linear_scene_referred_radiance_buffer();
+        img.recover_linear_scene_referred_radiance();
+        assert_eq!(img.pixels().len(), expect.len());
+        for (a, b) in img.pixels().iter().zip(expect.iter()) {
+            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn linear_scene_referred_buffer_no_gamma_equals_scene_referred() {
+        // Without GAMMA the gamma-aware buffer must equal the plain
+        // EXPOSURE/COLORCORR recovery buffer.
+        let pixels = vec![6.0_f32, 12.0, 15.0, 1.0, 2.0, 4.0];
+        let mut img = HdrImage::from_f32(2, 1, pixels).unwrap();
+        img.header.exposure = Some(3.0);
+        img.header.colorcorr = Some([2.0, 4.0, 5.0]);
+        let plain = img.scene_referred_radiance_buffer();
+        let gamma_aware = img.linear_scene_referred_radiance_buffer();
+        assert_eq!(plain.len(), gamma_aware.len());
+        for (a, b) in plain.iter().zip(gamma_aware.iter()) {
+            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn linear_scene_referred_luminance_no_gamma_equals_plain() {
+        // Without GAMMA the gamma-aware luminance buffer must match the
+        // plain scene-referred luminance buffer.
+        let pixels = vec![0.6_f32, 0.4, 0.2, 0.9, 0.5, 0.1];
+        let mut img = HdrImage::from_f32(2, 1, pixels).unwrap();
+        img.header.exposure = Some(2.0);
+        img.header.colorcorr = Some([1.2, 0.8, 1.0]);
+        let plain = img.scene_referred_luminance_buffer();
+        let gamma_aware = img.linear_scene_referred_luminance_buffer();
+        assert_eq!(plain.len(), gamma_aware.len());
+        for (a, b) in plain.iter().zip(gamma_aware.iter()) {
+            assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn linear_scene_referred_luminance_linearises_before_projecting() {
+        // A GAMMA-carrying picture: the luminance must be computed from
+        // stored^g, not from the raw stored channels. g=2 squares each
+        // channel before the 179*(0.265R+0.670G+0.065B) projection.
+        let stored = vec![0.5_f32, 0.5, 0.5];
+        let mut img = HdrImage::from_f32(1, 1, stored).unwrap();
+        img.header.gamma = Some(2.0);
+        let lum = img.linear_scene_referred_luminance_buffer();
+        // linear channel = 0.25 each ⇒ 179 * 0.25 * (0.265+0.670+0.065)=179*0.25.
+        let expect = 179.0 * 0.25 * (0.265 + 0.670 + 0.065);
+        assert!((lum[0] - expect).abs() < 1e-2, "{} vs {expect}", lum[0]);
+        // Non-mutating: slot survives.
+        assert_eq!(img.header.gamma, Some(2.0));
+    }
+
+    #[test]
+    fn apply_gamma_encoding_inverts_linearize_gamma() {
+        // Round-trip: encode a linear buffer with g then linearise back.
+        let original = vec![0.6_f32, 0.4, 0.2, 0.9, 0.1, 0.05];
+        let mut img = HdrImage::from_f32(2, 1, original.clone()).unwrap();
+        assert!(img.apply_gamma_encoding(2.2));
+        assert_eq!(img.header.gamma, Some(2.2));
+        // Encoded buffer differs from the linear original.
+        assert!(
+            img.pixels()
+                .iter()
+                .zip(original.iter())
+                .any(|(a, b)| (a - b).abs() > 1e-3)
+        );
+        img.linearize_gamma();
+        for (a, b) in img.pixels().iter().zip(original.iter()) {
+            assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+        }
+        assert!(img.header.gamma.is_none());
+    }
+
+    #[test]
+    fn apply_gamma_encoding_rejects_degenerate_and_records_unit() {
+        let mut img = HdrImage::from_f32(1, 1, vec![0.5, 0.4, 0.3]).unwrap();
+        for g in [0.0_f32, -1.0, f32::NAN, f32::INFINITY] {
+            let before = img.pixels().clone();
+            assert!(!img.apply_gamma_encoding(g), "g={g} should reject");
+            assert_eq!(img.pixels(), before, "g={g} must leave pixels untouched");
+            assert!(img.header.gamma.is_none(), "g={g} must not record");
+        }
+        // Exact 1.0 is the identity but still records GAMMA=1.
+        let before = img.pixels().clone();
+        assert!(img.apply_gamma_encoding(1.0));
+        assert_eq!(img.pixels(), before);
+        assert_eq!(img.header.gamma, Some(1.0));
+    }
+
+    #[test]
+    fn effective_exposure_defaults_to_one_when_absent() {
+        // Spec: "No EXPOSURE ⇒ none applied." Helper returns 1.0 (the
+        // identity multiplier) when the slot is None.
+        let img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
+        assert!(img.header.exposure.is_none());
+        assert!((img.effective_exposure() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn effective_exposure_returns_header_value_when_set() {
+        // When the file declared (or the decoder folded multiple records
+        // into) an EXPOSURE= value, the helper returns it verbatim.
+        let mut img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
+        img.header.exposure = Some(0.5);
+        assert!((img.effective_exposure() - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn effective_exposure_returns_explicit_one_when_set() {
+        // An explicit `EXPOSURE=1.0` and the no-record case both produce
+        // 1.0 — the helper intentionally collapses both to the identity
+        // factor because the multiplicative semantics are identical. The
+        // caller that needs to distinguish "file declared it" from "file
+        // omitted it" matches on header.exposure directly.
+        let mut img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
+        img.header.exposure = Some(1.0);
+        assert!((img.effective_exposure() - 1.0).abs() < 1e-6);
+        assert_eq!(img.header.exposure, Some(1.0));
+    }
+
+    #[test]
+    fn effective_exposure_does_not_perturb_header_slot() {
+        // The helper reads the slot — it must not clear it (the
+        // typed-slot inspector contract). Verified by re-reading the
+        // header field after the call.
+        let mut img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
+        img.header.exposure = Some(2.5);
+        let _ = img.effective_exposure();
+        assert_eq!(img.header.exposure, Some(2.5));
+    }
+
+    #[test]
+    fn effective_colorcorr_defaults_to_unit_triple_when_absent() {
+        // Spec: COLORCORR "should have unit brightness so it does not
+        // change overall brightness"; absent record ⇒ the per-channel
+        // identity triple [1.0, 1.0, 1.0].
+        let img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
+        assert!(img.header.colorcorr.is_none());
+        let c = img.effective_colorcorr();
+        assert!((c[0] - 1.0).abs() < 1e-6);
+        assert!((c[1] - 1.0).abs() < 1e-6);
+        assert!((c[2] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn effective_colorcorr_returns_header_value_when_set() {
+        let mut img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
+        img.header.colorcorr = Some([2.0, 4.0, 8.0]);
+        let c = img.effective_colorcorr();
+        assert!((c[0] - 2.0).abs() < 1e-6);
+        assert!((c[1] - 4.0).abs() < 1e-6);
+        assert!((c[2] - 8.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn effective_colorcorr_returns_explicit_unit_triple_when_set() {
+        // Explicit `COLORCORR=1 1 1` and absent-record both produce
+        // [1, 1, 1]. The helper folds them; callers needing the
+        // distinction match the typed slot.
+        let mut img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
+        img.header.colorcorr = Some([1.0, 1.0, 1.0]);
+        let c = img.effective_colorcorr();
+        assert!((c[0] - 1.0).abs() < 1e-6);
+        assert!((c[1] - 1.0).abs() < 1e-6);
+        assert!((c[2] - 1.0).abs() < 1e-6);
+        assert_eq!(img.header.colorcorr, Some([1.0, 1.0, 1.0]));
+    }
+
+    #[test]
+    fn effective_colorcorr_does_not_perturb_header_slot() {
+        let mut img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
+        img.header.colorcorr = Some([0.7, 0.5, 0.3]);
+        let _ = img.effective_colorcorr();
+        assert_eq!(img.header.colorcorr, Some([0.7, 0.5, 0.3]));
+    }
+
+    #[test]
+    fn effective_primaries_is_idempotent_with_record_roundtrip() {
+        // The default Radiance primaries must survive the on-disk
+        // PRIMARIES record round-trip without drift, so a caller that
+        // re-encodes with `header.primaries = Some(effective)` and
+        // re-decodes recovers the same chromaticities.
+        let img = HdrImage::from_f32(1, 1, vec![0.0, 0.0, 0.0]).unwrap();
+        let p = img.effective_primaries();
+        let s = p.to_record_string();
+        let back = Primaries::from_record_str(&s).expect("PRIMARIES round-trip parse");
+        assert!((back.red.0 - p.red.0).abs() < 1e-5);
+        assert!((back.green.0 - p.green.0).abs() < 1e-5);
+        assert!((back.blue.0 - p.blue.0).abs() < 1e-5);
+        assert!((back.white.0 - p.white.0).abs() < 1e-5);
+        assert!((back.white.1 - p.white.1).abs() < 1e-5);
+    }
+
+    // -- Geometric reorientation of the displayed buffer (§2 matrix) --
+
+    /// Build a `w × h` picture whose every pixel carries its own `(x, y)`
+    /// in the R and G channels (B held at a constant marker). This makes a
+    /// geometric permutation directly auditable: after a transform the
+    /// pixel at output `(ox, oy)` must carry the source `(x, y)` the
+    /// coordinate model predicts.
+    fn coord_image(w: u32, h: u32) -> HdrImage {
+        let mut pixels = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                pixels.push(x as f32);
+                pixels.push(y as f32);
+                pixels.push(0.5);
+            }
+        }
+        HdrImage::from_f32(w, h, pixels).unwrap()
+    }
+
+    /// Coordinate ground-truth model, mirrored from the header-module test
+    /// (kept independent of the buffer permutation under test).
+    fn model_dst(op: GeometricOp, x: i64, y: i64, w: i64, h: i64) -> (i64, i64, i64, i64) {
+        match op {
+            GeometricOp::Identity => (x, y, w, h),
+            GeometricOp::FlipHorizontal => (w - 1 - x, y, w, h),
+            GeometricOp::FlipVertical => (x, h - 1 - y, w, h),
+            GeometricOp::Rotate180 => (w - 1 - x, h - 1 - y, w, h),
+            GeometricOp::Rotate90Cw => (h - 1 - y, x, h, w),
+            GeometricOp::Rotate90Ccw => (y, w - 1 - x, h, w),
+            GeometricOp::Transpose => (y, x, h, w),
+            GeometricOp::AntiTranspose => (h - 1 - y, w - 1 - x, h, w),
+        }
+    }
+
+    fn pixel_at(img: &HdrImage, x: u32, y: u32) -> [f32; 3] {
+        let off = ((y * img.width + x) * 3) as usize;
+        [
+            img.pixels()[off],
+            img.pixels()[off + 1],
+            img.pixels()[off + 2],
+        ]
+    }
+
+    #[test]
+    fn apply_geometric_matches_coordinate_model_for_every_op() {
+        // A non-square, content-asymmetric picture so a stray transpose,
+        // mirror, or dimension swap is observable.
+        let (w, h) = (3u32, 5u32);
+        for op in GeometricOp::ALL {
+            let mut img = coord_image(w, h);
+            img.apply_geometric(op);
+            // Dimensions follow the model.
+            let (_, _, mw, mh) = model_dst(op, 0, 0, w as i64, h as i64);
+            assert_eq!(
+                (img.width as i64, img.height as i64),
+                (mw, mh),
+                "{op:?}: output dimensions",
+            );
+            // Every source pixel landed where the model says.
+            for y in 0..h {
+                for x in 0..w {
+                    let (dx, dy, _, _) = model_dst(op, x as i64, y as i64, w as i64, h as i64);
+                    let got = pixel_at(&img, dx as u32, dy as u32);
+                    assert_eq!(
+                        [got[0] as u32, got[1] as u32],
+                        [x, y],
+                        "{op:?}: source ({x},{y}) expected at ({dx},{dy})",
+                    );
+                    assert_eq!(got[2], 0.5, "{op:?}: B marker disturbed");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn apply_geometric_inverse_restores_buffer_bit_for_bit() {
+        let original = coord_image(4, 7);
+        for op in GeometricOp::ALL {
+            let mut img = original.clone();
+            img.apply_geometric(op);
+            img.apply_geometric(op.inverse());
+            assert_eq!(img.width, original.width, "{op:?}: width restored");
+            assert_eq!(img.height, original.height, "{op:?}: height restored");
+            assert_eq!(img.pixels(), original.pixels(), "{op:?}: pixels restored");
+        }
+    }
+
+    #[test]
+    fn apply_geometric_composition_equals_single_then_op() {
+        // Applying `a` then `b` must equal applying `a.then(b)` once — the
+        // group law realised on the actual pixel buffer.
+        let original = coord_image(3, 5);
+        for a in GeometricOp::ALL {
+            for b in GeometricOp::ALL {
+                let mut seq = original.clone();
+                seq.apply_geometric(a);
+                seq.apply_geometric(b);
+
+                let mut one = original.clone();
+                one.apply_geometric(a.then(b));
+
+                assert_eq!(
+                    (seq.width, seq.height),
+                    (one.width, one.height),
+                    "{a:?}.then({b:?}): dims",
+                );
+                assert_eq!(seq.pixels(), one.pixels(), "{a:?}.then({b:?}): pixels");
+            }
+        }
+    }
+
+    #[test]
+    fn to_orientation_then_normalize_from_is_identity() {
+        let original = coord_image(5, 3);
+        for o in [
+            Orientation::Standard,
+            Orientation::FlipX,
+            Orientation::Rotate180,
+            Orientation::FlipY,
+            Orientation::Rotate90Cw,
+            Orientation::Rotate90CwFlipY,
+            Orientation::Rotate90Ccw,
+            Orientation::Rotate90CcwFlipY,
+        ] {
+            let mut img = original.clone();
+            img.to_orientation(o);
+            img.normalize_from(o);
+            assert_eq!(img.width, original.width, "{o:?}");
+            assert_eq!(img.height, original.height, "{o:?}");
+            assert_eq!(img.pixels(), original.pixels(), "{o:?}: round-trip");
+        }
+    }
+
+    #[test]
+    fn reorient_equals_normalize_then_to_orientation() {
+        // reorient(from, to) must equal: normalize_from(from) then
+        // to_orientation(to) — done across the full 8×8 orientation matrix.
+        let all = [
+            Orientation::Standard,
+            Orientation::FlipX,
+            Orientation::Rotate180,
+            Orientation::FlipY,
+            Orientation::Rotate90Cw,
+            Orientation::Rotate90CwFlipY,
+            Orientation::Rotate90Ccw,
+            Orientation::Rotate90CcwFlipY,
+        ];
+        let original = coord_image(4, 6);
+        for from in all {
+            for to in all {
+                let mut a = original.clone();
+                a.reorient(from, to);
+
+                let mut b = original.clone();
+                b.normalize_from(from);
+                b.to_orientation(to);
+
+                assert_eq!((a.width, a.height), (b.width, b.height), "{from:?}->{to:?}");
+                assert_eq!(a.pixels(), b.pixels(), "{from:?}->{to:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn reorient_same_orientation_is_identity() {
+        let all = [
+            Orientation::Standard,
+            Orientation::FlipX,
+            Orientation::Rotate180,
+            Orientation::FlipY,
+            Orientation::Rotate90Cw,
+            Orientation::Rotate90CwFlipY,
+            Orientation::Rotate90Ccw,
+            Orientation::Rotate90CcwFlipY,
+        ];
+        let original = coord_image(3, 7);
+        for o in all {
+            let mut img = original.clone();
+            img.reorient(o, o);
+            assert_eq!(img.pixels(), original.pixels(), "{o:?}: reorient(o,o)");
+            assert_eq!((img.width, img.height), (original.width, original.height));
+        }
+    }
+
+    #[test]
+    fn apply_geometric_on_zero_dimension_swaps_extents_only() {
+        // A degenerate 0×4 picture: a dimension-swapping op must still
+        // report swapped extents, and nothing panics.
+        // The constructors reject zero dimensions, so build the
+        // degenerate shape directly (in-crate) to cover the guard.
+        let mut img = degenerate(0, 4);
+        img.apply_geometric(GeometricOp::Rotate90Cw);
+        assert_eq!((img.width, img.height), (4, 0));
+        assert!(img.pixels().is_empty());
+        // Aspect-preserving op leaves the (still empty) shape alone.
+        img.apply_geometric(GeometricOp::FlipVertical);
+        assert_eq!((img.width, img.height), (4, 0));
+    }
+
+    #[test]
+    fn rotate_90_cw_is_visually_a_quarter_turn() {
+        // Concrete 2×1 sanity check independent of the model helper: a row
+        // [A, B] rotated 90° CW becomes a column with A on top, B below.
+        let mut img = HdrImage::from_f32(2, 1, vec![1.0, 0.0, 0.0, 2.0, 0.0, 0.0]).unwrap();
+        img.apply_geometric(GeometricOp::Rotate90Cw);
+        assert_eq!((img.width, img.height), (1, 2));
+        assert_eq!(pixel_at(&img, 0, 0)[0], 1.0, "A on top");
+        assert_eq!(pixel_at(&img, 0, 1)[0], 2.0, "B below");
     }
 }
