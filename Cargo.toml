@@ -21,7 +21,7 @@ categories = ["multimedia::encoding", "multimedia::images"]
 # entirely. Without `registry` the crate exposes the standalone
 # `parse_hdr` / `encode_hdr` API plus crate-local `HdrImage` /
 # `HdrError` types and never references `oxideav-core`.
-oxideav-core = { version = "0.1", optional = true }
+oxideav-core = { version = "0.3", optional = true }
 
 [features]
 default = ["registry"]
